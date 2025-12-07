@@ -1,13 +1,48 @@
-node_modules
-.env
-*.log
-dist
-.DS_Store
-__pycache__
-*.pyc
+# Dependencies
+node_modules/
 venv/
+
+# Environment files (contain secrets)
+.env
+.env.local
+.env.*.local
+
+# Build output
+dist/
+build/
+.vite/
+
+# IDE
 .idea/
 .vscode/
 *.swp
-.cache/
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.pytest_cache/
+
+# Logs
 logs/
+*.log
+
+# Cache
+.cache/
+.npm/
+
+# Claude Code config (local settings)
+.claude/
+
+# Test scripts with credentials
+scripts/check_tushare_token.js
+
+# Temporary files
+*.tmp
+*.temp

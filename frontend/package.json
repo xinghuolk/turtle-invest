@@ -1,0 +1,63 @@
+{
+  "name": "stock-screening-frontend",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=18",
+    "npm": ">=10"
+  },
+  "scripts": {
+    "dev": "vite --open",
+    "build": "run-s build:update-bulma-colors build:client",
+    "build:update-bulma-colors": "bulma-css-vars",
+    "build:client": "cross-env NODE_ENV=production vite build",
+    "start": "cross-env NODE_ENV=production serve dist -s -p 5000",
+    "test": "run-p test:*",
+    "test:tsc": "vue-tsc --noEmit"
+  },
+  "dependencies": {
+    "@cssninja/bulma-css-vars": "0.9.3",
+    "@fontsource-variable/fira-code": "5.2.5",
+    "@fontsource-variable/montserrat": "5.2.5",
+    "@fontsource-variable/roboto-flex": "5.2.5",
+    "@unhead/addons": "2.0.3",
+    "@unhead/ssr": "2.0.3",
+    "@unhead/vue": "2.0.3",
+    "@vueuse/core": "13.0.0",
+    "@vueuse/router": "13.0.0",
+    "bulma": "npm:@cssninja/bulma@0.9.4",
+    "cross-env": "7.0.3",
+    "defu": "6.1.4",
+    "focus-trap": "7.6.4",
+    "focus-trap-vue": "4.0.3",
+    "iconify-icon": "2.3.0",
+    "npm-run-all": "4.1.5",
+    "pinia": "3.0.1",
+    "serve": "14.2.4",
+    "tslib": "2.8.1",
+    "ufo": "1.5.4",
+    "unhead": "2.0.3",
+    "unplugin-vue-router": "0.12.0",
+    "vee-validate": "4.15.0",
+    "vue": "3.5.13",
+    "vue-router": "4.5.0",
+    "axios": "^1.6.0",
+    "apexcharts": "^4.0.0",
+    "vue3-apexcharts": "^1.8.0",
+    "dayjs": "^1.11.10"
+  },
+  "devDependencies": {
+    "@types/node": "22.13.17",
+    "@vitejs/plugin-vue": "5.2.3",
+    "rollup-plugin-purgecss": "7.0.2",
+    "sass": "1.75.0",
+    "terser": "5.39.0",
+    "typescript": "5.8.2",
+    "unplugin-auto-import": "19.1.2",
+    "unplugin-vue-components": "28.4.1",
+    "vite": "6.2.4",
+    "vite-plugin-vue-devtools": "7.7.2",
+    "vue-tsc": "2.2.8"
+  }
+}

@@ -1,0 +1,708 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+数据导入脚本 - 获取样本股票数据并导入数据库
+支持A股和港股
+"""
+
+import akshare as ak
+import pandas as pd
+import psycopg2
+from psycopg2.extras import execute_values
+import time
+from datetime import datetime, timedelta
+import sys
+import re
+
+# 数据库配置
+DB_CONFIG = {
+    'host': 'localhost',
+    'port': 5435,
+    'database': 'stock_screening',
+    'user': 'postgres',
+    'password': 'dev_password_2025'
+}
+
+# A股样本股票 (22只)
+A_STOCKS = {
+    # 银行股 (6只) - 高分红代表
+    '601398': {'name': '工商银行', 'industry_l1': '银行', 'industry_l2': '国有大型银行'},
+    '601939': {'name': '建设银行', 'industry_l1': '银行', 'industry_l2': '国有大型银行'},
+    '600036': {'name': '招商银行', 'industry_l1': '银行', 'industry_l2': '股份制银行'},
+    '601166': {'name': '兴业银行', 'industry_l1': '银行', 'industry_l2': '股份制银行'},
+    '601288': {'name': '农业银行', 'industry_l1': '银行', 'industry_l2': '国有大型银行'},
+
+    # 公用事业 (3只) - 稳定分红
+    '600900': {'name': '长江电力', 'industry_l1': '公用事业', 'industry_l2': '电力'},
+    '600011': {'name': '华能国际', 'industry_l1': '公用事业', 'industry_l2': '电力'},
+    '600886': {'name': '国投电力', 'industry_l1': '公用事业', 'industry_l2': '电力'},
+
+    # 消费品 (4只) - 价值投资标的
+    '600519': {'name': '贵州茅台', 'industry_l1': '食品饮料', 'industry_l2': '白酒'},
+    '000858': {'name': '五粮液', 'industry_l1': '食品饮料', 'industry_l2': '白酒'},
+    '600887': {'name': '伊利股份', 'industry_l1': '食品饮料', 'industry_l2': '乳制品'},
+    '000568': {'name': '泸州老窖', 'industry_l1': '食品饮料', 'industry_l2': '白酒'},
+
+    # 保险 (2只)
+    '601318': {'name': '中国平安', 'industry_l1': '非银金融', 'industry_l2': '保险'},
+    '601601': {'name': '中国太保', 'industry_l1': '非银金融', 'industry_l2': '保险'},
+
+    # 能源 (3只)
+    '601857': {'name': '中国石油', 'industry_l1': '石油石化', 'industry_l2': '油气开采'},
+    '600028': {'name': '中国石化', 'industry_l1': '石油石化', 'industry_l2': '炼化'},
+    '601088': {'name': '中国神华', 'industry_l1': '煤炭', 'industry_l2': '煤炭开采'},
+
+    # 家电 (2只)
+    '000651': {'name': '格力电器', 'industry_l1': '家用电器', 'industry_l2': '白色家电'},
+    '000333': {'name': '美的集团', 'industry_l1': '家用电器', 'industry_l2': '白色家电'},
+
+    # 通信 (2只)
+    '600941': {'name': '中国移动', 'industry_l1': '通信', 'industry_l2': '电信运营'},
+    '601728': {'name': '中国电信', 'industry_l1': '通信', 'industry_l2': '电信运营'},
+}
+
+# 港股样本股票 (8只)
+HK_STOCKS = {
+    '00001': {'name': '长和', 'industry_l1': '综合企业', 'industry_l2': '多元化控股'},
+    '01113': {'name': '长实集团', 'industry_l1': '房地产', 'industry_l2': '房地产开发'},
+    '02319': {'name': '蒙牛乳业', 'industry_l1': '食品饮料', 'industry_l2': '乳制品'},
+    '02648': {'name': '安井食品', 'industry_l1': '食品饮料', 'industry_l2': '速冻食品'},
+    '01810': {'name': '小米集团', 'industry_l1': '科技', 'industry_l2': '消费电子'},
+    '06862': {'name': '海底捞', 'industry_l1': '餐饮', 'industry_l2': '火锅连锁'},
+    '01448': {'name': '福寿园', 'industry_l1': '殡葬服务', 'industry_l2': '墓园运营'},
+    '00696': {'name': '中国民航信息网络', 'industry_l1': '信息技术', 'industry_l2': '航空信息服务'},
+}
+
+
+def get_db_connection():
+    """获取数据库连接"""
+    return psycopg2.connect(**DB_CONFIG)
+
+
+def import_stocks():
+    """导入股票基础信息（A股+港股）"""
+    print("\n=== 导入股票基础信息 ===")
+    conn = get_db_connection()
+    cur = conn.cursor()
+
+    stocks_data = []
+
+    # A股
+    for code, info in A_STOCKS.items():
+        market = 'SH' if code.startswith('6') else 'SZ'
+        stocks_data.append((
+            code,
+            info['name'],
+            market,
+            info['industry_l1'],
+            info['industry_l2'],
+            'active'
+        ))
+
+    # 港股
+    for code, info in HK_STOCKS.items():
+        stocks_data.append((
+            code,
+            info['name'],
+            'HK',
+            info['industry_l1'],
+            info['industry_l2'],
+            'active'
+        ))
+
+    insert_sql = """
+        INSERT INTO stocks (stock_code, stock_name, market, industry_l1, industry_l2, status)
+        VALUES %s
+        ON CONFLICT (stock_code) DO UPDATE SET
+            stock_name = EXCLUDED.stock_name,
+            industry_l1 = EXCLUDED.industry_l1,
+            industry_l2 = EXCLUDED.industry_l2,
+            updated_at = CURRENT_TIMESTAMP
+    """
+
+    execute_values(cur, insert_sql, stocks_data)
+    conn.commit()
+    print(f"✅ 导入 {len(stocks_data)} 只股票基础信息")
+
+    cur.close()
+    conn.close()
+
+
+def import_daily_quotes(code, name, years=3):
+    """导入历史行情数据"""
+    print(f"  获取 {code} {name} 行情数据...", end=' ')
+
+    try:
+        end_date = datetime.now().strftime("%Y%m%d")
+        start_date = (datetime.now() - timedelta(days=365*years)).strftime("%Y%m%d")
+
+        df = ak.stock_zh_a_hist(
+            symbol=code,
+            period="daily",
+            start_date=start_date,
+            end_date=end_date,
+            adjust="qfq"
+        )
+
+        if df is None or len(df) == 0:
+            print("❌ 无数据")
+            return 0
+
+        conn = get_db_connection()
+        cur = conn.cursor()
+
+        quotes_data = []
+        for _, row in df.iterrows():
+            quotes_data.append((
+                code,
+                row['日期'],
+                row['开盘'],
+                row['最高'],
+                row['最低'],
+                row['收盘'],
+                row.get('昨收', None),
+                int(row['成交量']) * 100,  # 手转股
+                row['成交额'],
+                row.get('换手率', None),
+                row.get('涨跌额', None),
+                row.get('涨跌幅', None),
+                row.get('振幅', None)
+            ))
+
+        insert_sql = """
+            INSERT INTO daily_quotes (
+                stock_code, trade_date, open_price, high_price, low_price,
+                close_price, prev_close, volume, amount, turnover_rate,
+                change_amount, change_pct, amplitude
+            ) VALUES %s
+            ON CONFLICT (stock_code, trade_date) DO UPDATE SET
+                close_price = EXCLUDED.close_price,
+                volume = EXCLUDED.volume,
+                amount = EXCLUDED.amount
+        """
+
+        execute_values(cur, insert_sql, quotes_data)
+        conn.commit()
+        cur.close()
+        conn.close()
+
+        print(f"✅ {len(quotes_data)} 条")
+        return len(quotes_data)
+
+    except Exception as e:
+        print(f"❌ 错误: {e}")
+        return 0
+
+
+def import_financial_statements(code, name):
+    """导入财务报表数据"""
+    print(f"  获取 {code} {name} 财务数据...", end=' ')
+
+    try:
+        # 获取利润表
+        income_df = ak.stock_financial_report_sina(stock=code, symbol="利润表")
+        # 获取现金流量表
+        cashflow_df = ak.stock_financial_report_sina(stock=code, symbol="现金流量表")
+        # 获取资产负债表
+        balance_df = ak.stock_financial_report_sina(stock=code, symbol="资产负债表")
+
+        if income_df is None or len(income_df) == 0:
+            print("❌ 无数据")
+            return 0
+
+        conn = get_db_connection()
+        cur = conn.cursor()
+
+        # 只取年报数据（12-31结尾）
+        financial_data = []
+        for i in range(min(len(income_df), 10)):  # 最近10期
+            try:
+                report_date = income_df.iloc[i]['报告日期']
+                if not str(report_date).endswith('12-31'):
+                    continue
+
+                report_year = int(str(report_date)[:4])
+
+                # 从利润表提取
+                revenue = income_df.iloc[i].get('营业收入', None)
+                net_profit = income_df.iloc[i].get('净利润', None)
+
+                # 从现金流量表提取
+                operating_cf = None
+                capex = None
+                if i < len(cashflow_df):
+                    operating_cf = cashflow_df.iloc[i].get('经营活动产生的现金流量净额', None)
+                    capex = cashflow_df.iloc[i].get('购建固定资产、无形资产和其他长期资产支付的现金', None)
+
+                # 从资产负债表提取
+                total_assets = None
+                total_liabilities = None
+                total_equity = None
+                if i < len(balance_df):
+                    total_assets = balance_df.iloc[i].get('资产总计', None)
+                    total_liabilities = balance_df.iloc[i].get('负债合计', None)
+                    total_equity = balance_df.iloc[i].get('所有者权益合计', None)
+
+                # 转换为数值，处理None
+                def to_decimal(val):
+                    if val is None or pd.isna(val):
+                        return None
+                    try:
+                        return float(val)
+                    except:
+                        return None
+
+                financial_data.append((
+                    code,
+                    report_year,
+                    'annual',
+                    to_decimal(revenue),
+                    to_decimal(net_profit),
+                    to_decimal(total_assets),
+                    to_decimal(total_liabilities),
+                    to_decimal(total_equity),
+                    to_decimal(operating_cf),
+                    None,  # investing_cash_flow
+                    None,  # financing_cash_flow
+                    to_decimal(operating_cf) - to_decimal(capex) if operating_cf and capex else None  # free_cash_flow
+                ))
+
+            except Exception as e:
+                continue
+
+        if financial_data:
+            insert_sql = """
+                INSERT INTO financial_statements (
+                    stock_code, report_year, report_type, revenue, net_profit,
+                    total_assets, total_liabilities, total_equity,
+                    operating_cash_flow, investing_cash_flow, financing_cash_flow, free_cash_flow
+                ) VALUES %s
+                ON CONFLICT (stock_code, report_year, report_type) DO UPDATE SET
+                    revenue = EXCLUDED.revenue,
+                    net_profit = EXCLUDED.net_profit,
+                    total_assets = EXCLUDED.total_assets,
+                    updated_at = CURRENT_TIMESTAMP
+            """
+            execute_values(cur, insert_sql, financial_data)
+            conn.commit()
+
+        cur.close()
+        conn.close()
+
+        print(f"✅ {len(financial_data)} 期")
+        return len(financial_data)
+
+    except Exception as e:
+        print(f"❌ 错误: {e}")
+        return 0
+
+
+def import_dividend_records(code, name):
+    """导入分红记录"""
+    print(f"  获取 {code} {name} 分红数据...", end=' ')
+
+    try:
+        df = ak.stock_dividend_cninfo(symbol=code)
+
+        if df is None or len(df) == 0:
+            print("❌ 无数据")
+            return 0
+
+        conn = get_db_connection()
+        cur = conn.cursor()
+
+        dividend_data = []
+        for _, row in df.iterrows():
+            try:
+                report_date = row.get('报告日期', '')
+                dividend_year = int(str(report_date)[:4]) if report_date else None
+
+                # 每股派息（每10股转换为每股）
+                cash_dividend = row.get('每股派息', 0)
+                if cash_dividend and not pd.isna(cash_dividend):
+                    cash_dividend = float(cash_dividend) / 10
+                else:
+                    cash_dividend = None
+
+                ex_date = row.get('除权除息日', None)
+                if pd.isna(ex_date):
+                    ex_date = None
+
+                dividend_data.append((
+                    code,
+                    ex_date,
+                    dividend_year,
+                    cash_dividend,
+                    'completed'
+                ))
+            except Exception as e:
+                continue
+
+        if dividend_data:
+            insert_sql = """
+                INSERT INTO dividend_records (
+                    stock_code, ex_dividend_date, dividend_year, cash_dividend, status
+                ) VALUES %s
+                ON CONFLICT DO NOTHING
+            """
+            execute_values(cur, insert_sql, dividend_data)
+            conn.commit()
+
+        cur.close()
+        conn.close()
+
+        print(f"✅ {len(dividend_data)} 次")
+        return len(dividend_data)
+
+    except Exception as e:
+        print(f"❌ 错误: {e}")
+        return 0
+
+
+def import_realtime_quotes():
+    """导入A股实时行情（用于获取市值、PE、PB等）"""
+    print("\n=== 获取A股实时行情数据 ===")
+
+    try:
+        df = ak.stock_zh_a_spot_em()
+
+        if df is None or len(df) == 0:
+            print("❌ 获取实时行情失败")
+            return
+
+        conn = get_db_connection()
+        cur = conn.cursor()
+
+        updated = 0
+
+        for code in A_STOCKS.keys():
+            stock_row = df[df['代码'] == code]
+            if len(stock_row) == 0:
+                continue
+
+            row = stock_row.iloc[0]
+
+            try:
+                update_sql = """
+                    UPDATE daily_quotes
+                    SET total_market_cap = %s,
+                        float_market_cap = %s,
+                        pe_ttm = %s,
+                        pb = %s
+                    WHERE stock_code = %s AND trade_date = (
+                        SELECT MAX(trade_date) FROM daily_quotes WHERE stock_code = %s
+                    )
+                """
+                cur.execute(update_sql, (
+                    row.get('总市值', None),
+                    row.get('流通市值', None),
+                    row.get('市盈率-动态', None),
+                    row.get('市净率', None),
+                    code,
+                    code
+                ))
+                updated += 1
+            except Exception as e:
+                continue
+
+        conn.commit()
+        cur.close()
+        conn.close()
+
+        print(f"✅ 更新 {updated} 只A股的市值数据")
+
+    except Exception as e:
+        print(f"❌ 获取A股实时行情失败: {e}")
+
+
+# ============ 港股数据导入函数 ============
+
+def import_hk_daily_quotes(code, name, years=3):
+    """导入港股历史行情数据"""
+    print(f"  获取 {code} {name} 行情数据...", end=' ')
+
+    try:
+        df = ak.stock_hk_daily(symbol=code, adjust="qfq")
+
+        if df is None or len(df) == 0:
+            print("❌ 无数据")
+            return 0
+
+        # 只取最近N年的数据，处理日期格式
+        cutoff_date = datetime.now() - timedelta(days=365*years)
+        df['date'] = pd.to_datetime(df['date'])
+        df = df[df['date'] >= cutoff_date]
+
+        conn = get_db_connection()
+        cur = conn.cursor()
+
+        quotes_data = []
+        for _, row in df.iterrows():
+            quotes_data.append((
+                code,
+                row['date'],
+                row['open'],
+                row['high'],
+                row['low'],
+                row['close'],
+                None,  # prev_close
+                int(row['volume']),
+                None,  # amount
+                None,  # turnover_rate
+                None,  # change_amount
+                None,  # change_pct
+                None   # amplitude
+            ))
+
+        insert_sql = """
+            INSERT INTO daily_quotes (
+                stock_code, trade_date, open_price, high_price, low_price,
+                close_price, prev_close, volume, amount, turnover_rate,
+                change_amount, change_pct, amplitude
+            ) VALUES %s
+            ON CONFLICT (stock_code, trade_date) DO UPDATE SET
+                close_price = EXCLUDED.close_price,
+                volume = EXCLUDED.volume
+        """
+
+        execute_values(cur, insert_sql, quotes_data)
+        conn.commit()
+        cur.close()
+        conn.close()
+
+        print(f"✅ {len(quotes_data)} 条")
+        return len(quotes_data)
+
+    except Exception as e:
+        print(f"❌ 错误: {e}")
+        return 0
+
+
+def import_hk_financial(code, name):
+    """导入港股财务指标"""
+    print(f"  获取 {code} {name} 财务数据...", end=' ')
+
+    try:
+        df = ak.stock_hk_financial_indicator_em(symbol=code)
+
+        if df is None or len(df) == 0:
+            print("❌ 无数据")
+            return 0
+
+        conn = get_db_connection()
+        cur = conn.cursor()
+
+        # 港股财务指标是单行数据，取当前年份
+        report_year = datetime.now().year
+
+        def to_decimal(val):
+            if val is None or pd.isna(val):
+                return None
+            try:
+                return float(val)
+            except:
+                return None
+
+        # 提取关键指标
+        revenue = to_decimal(df.get('营业总收入', [None])[0] if '营业总收入' in df.columns else None)
+        net_profit = to_decimal(df.get('净利润', [None])[0] if '净利润' in df.columns else None)
+        roe = to_decimal(df.get('股东权益回报率(%)', [None])[0] if '股东权益回报率(%)' in df.columns else None)
+        eps = to_decimal(df.get('基本每股收益(元)', [None])[0] if '基本每股收益(元)' in df.columns else None)
+
+        insert_sql = """
+            INSERT INTO financial_statements (
+                stock_code, report_year, report_type, revenue, net_profit, roe, eps
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (stock_code, report_year, report_type) DO UPDATE SET
+                revenue = EXCLUDED.revenue,
+                net_profit = EXCLUDED.net_profit,
+                roe = EXCLUDED.roe,
+                eps = EXCLUDED.eps,
+                updated_at = CURRENT_TIMESTAMP
+        """
+        cur.execute(insert_sql, (code, report_year, 'annual', revenue, net_profit, roe, eps))
+        conn.commit()
+        cur.close()
+        conn.close()
+
+        print(f"✅ 1 期")
+        return 1
+
+    except Exception as e:
+        print(f"❌ 错误: {e}")
+        return 0
+
+
+def import_hk_dividend(code, name):
+    """导入港股分红记录"""
+    print(f"  获取 {code} {name} 分红数据...", end=' ')
+
+    try:
+        df = ak.stock_hk_dividend_payout_em(symbol=code)
+
+        if df is None or len(df) == 0:
+            print("❌ 无数据")
+            return 0
+
+        conn = get_db_connection()
+        cur = conn.cursor()
+
+        dividend_data = []
+        for _, row in df.iterrows():
+            try:
+                # 提取财政年度
+                dividend_year = row.get('财政年度', None)
+                if pd.isna(dividend_year):
+                    continue
+
+                # 从分红方案中提取金额
+                scheme = row.get('分红方案', '')
+                cash_dividend = None
+                if scheme and '每股派' in str(scheme):
+                    match = re.search(r'每股派[港币人民币]*(\d+\.?\d*)', str(scheme))
+                    if match:
+                        cash_dividend = float(match.group(1))
+
+                ex_date = row.get('除净日', None)
+                if pd.isna(ex_date):
+                    ex_date = None
+
+                dividend_data.append((
+                    code,
+                    ex_date,
+                    int(dividend_year) if dividend_year else None,
+                    cash_dividend,
+                    'completed'
+                ))
+            except Exception as e:
+                continue
+
+        if dividend_data:
+            insert_sql = """
+                INSERT INTO dividend_records (
+                    stock_code, ex_dividend_date, dividend_year, cash_dividend, status
+                ) VALUES %s
+                ON CONFLICT DO NOTHING
+            """
+            execute_values(cur, insert_sql, dividend_data)
+            conn.commit()
+
+        cur.close()
+        conn.close()
+
+        print(f"✅ {len(dividend_data)} 次")
+        return len(dividend_data)
+
+    except Exception as e:
+        print(f"❌ 错误: {e}")
+        return 0
+
+
+def update_sync_status(sync_type, status, records=0, error=None):
+    """更新同步状态"""
+    conn = get_db_connection()
+    cur = conn.cursor()
+
+    cur.execute("""
+        UPDATE sync_status SET
+            last_sync_time = CURRENT_TIMESTAMP,
+            last_sync_status = %s,
+            records_synced = %s,
+            error_message = %s,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE sync_type = %s
+    """, (status, records, error, sync_type))
+
+    conn.commit()
+    cur.close()
+    conn.close()
+
+
+def main():
+    """主函数"""
+    print("=" * 60)
+    print("龟龟投资 - 数据导入脚本")
+    print("=" * 60)
+    print(f"开始时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    print(f"A股样本: {len(A_STOCKS)} 只")
+    print(f"港股样本: {len(HK_STOCKS)} 只")
+    print(f"总计: {len(A_STOCKS) + len(HK_STOCKS)} 只")
+
+    # 1. 导入股票基础信息
+    import_stocks()
+    update_sync_status('stock_list', 'success', len(A_STOCKS) + len(HK_STOCKS))
+
+    # ========== A股数据导入 ==========
+    print("\n" + "=" * 40)
+    print("A股数据导入")
+    print("=" * 40)
+
+    # 2. 导入A股行情数据
+    print("\n=== 导入A股历史行情数据 ===")
+    quotes_count = 0
+    for code, info in A_STOCKS.items():
+        count = import_daily_quotes(code, info['name'])
+        quotes_count += count
+        time.sleep(0.5)
+
+    # 3. 导入A股财务数据
+    print("\n=== 导入A股财务报表数据 ===")
+    financial_count = 0
+    for code, info in A_STOCKS.items():
+        count = import_financial_statements(code, info['name'])
+        financial_count += count
+        time.sleep(0.5)
+
+    # 4. 导入A股分红数据
+    print("\n=== 导入A股分红记录 ===")
+    dividend_count = 0
+    for code, info in A_STOCKS.items():
+        count = import_dividend_records(code, info['name'])
+        dividend_count += count
+        time.sleep(0.5)
+
+    # 5. 获取A股实时行情更新市值
+    import_realtime_quotes()
+
+    # ========== 港股数据导入 ==========
+    print("\n" + "=" * 40)
+    print("港股数据导入")
+    print("=" * 40)
+
+    # 6. 导入港股行情数据
+    print("\n=== 导入港股历史行情数据 ===")
+    for code, info in HK_STOCKS.items():
+        count = import_hk_daily_quotes(code, info['name'])
+        quotes_count += count
+        time.sleep(0.5)
+
+    # 7. 导入港股财务数据
+    print("\n=== 导入港股财务数据 ===")
+    for code, info in HK_STOCKS.items():
+        count = import_hk_financial(code, info['name'])
+        financial_count += count
+        time.sleep(0.5)
+
+    # 8. 导入港股分红数据
+    print("\n=== 导入港股分红记录 ===")
+    for code, info in HK_STOCKS.items():
+        count = import_hk_dividend(code, info['name'])
+        dividend_count += count
+        time.sleep(0.5)
+
+    # 更新同步状态
+    update_sync_status('daily_quotes', 'success', quotes_count)
+    update_sync_status('financial_statements', 'success', financial_count)
+    update_sync_status('dividend_records', 'success', dividend_count)
+
+    print("\n" + "=" * 60)
+    print("数据导入完成!")
+    print(f"结束时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    print(f"行情数据: {quotes_count} 条")
+    print(f"财务数据: {financial_count} 期")
+    print(f"分红数据: {dividend_count} 次")
+    print("=" * 60)
+
+
+if __name__ == '__main__':
+    main()
