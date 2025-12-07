@@ -1,0 +1,118 @@
+version: '3.8'
+
+services:
+  # PostgreSQL 数据库
+  postgres:
+    image: postgres:15-alpine
+    container_name: stock_postgres
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-stock_screening}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./database/migrations:/docker-entrypoint-initdb.d
+    ports:
+      - "5435:5432"  # 宿主机5435映射到容器5432
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - stock_network
+
+  # Redis 缓存
+  redis:
+    image: redis:7-alpine
+    container_name: stock_redis
+    command: redis-server --appendonly yes
+    ports:
+      - "6382:6379"  # 宿主机6382映射到容器6379
+    volumes:
+      - redis_data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks:
+      - stock_network
+
+  # Python 数据服务 (AKShare)
+  python-data-service:
+    build:
+      context: ./python-service
+      dockerfile: Dockerfile
+    container_name: stock_python_service
+    ports:
+      - "5000:5000"  # Python Flask API端口
+    restart: unless-stopped
+    environment:
+      - PYTHONUNBUFFERED=1
+    healthcheck:
+      test: ["CMD", "python", "-c", "import requests; requests.get('http://localhost:5000/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    networks:
+      - stock_network
+    # 可选：添加卷以持久化日志
+    volumes:
+      - ./logs/python:/app/logs
+
+  # Backend API（Node.js）
+  # backend:
+  #   build:
+  #     context: ./backend
+  #     dockerfile: Dockerfile
+  #   container_name: stock_backend
+  #   environment:
+  #     DB_HOST: postgres
+  #     DB_PORT: 5432  # 容器内部端口
+  #     REDIS_HOST: redis
+  #     REDIS_PORT: 6379  # 容器内部端口
+  #     PYTHON_SERVICE_URL: http://python-data-service:5000
+  #     NODE_ENV: ${NODE_ENV:-development}
+  #     PORT: 3500
+  #   ports:
+  #     - "3500:3500"  # 宿主机3500映射到容器3500
+  #   depends_on:
+  #     postgres:
+  #       condition: service_healthy
+  #     redis:
+  #       condition: service_healthy
+  #     python-data-service:
+  #       condition: service_healthy
+  #   restart: unless-stopped
+  #   volumes:
+  #     - ./logs/backend:/app/logs  # 日志持久化
+  #   networks:
+  #     - stock_network
+
+  # Frontend（Vue.js + Nginx）
+  # frontend:
+  #   build:
+  #     context: ./frontend
+  #     dockerfile: Dockerfile
+  #   container_name: stock_frontend
+  #   ports:
+  #     - "5174:80"  # 宿主机5174映射到容器80
+  #   restart: unless-stopped
+  #   depends_on:
+  #     - backend
+  #   networks:
+  #     - stock_network
+
+volumes:
+  postgres_data:
+    driver: local
+  redis_data:
+    driver: local
+
+networks:
+  stock_network:
+    driver: bridge

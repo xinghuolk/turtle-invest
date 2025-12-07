@@ -1,0 +1,2 @@
+stock_code,last_net_profit,median_net_profit_5y,payout_policy_type,payout_ratio_input,operating_cf,capex,fcf,cash,restricted_cash,net_debt,ebitda,interest_coverage,total_shares,current_market_cap,cancelled_buyback,target_dividend_yield,target_penetrating_yield,n_cons,payout_ratio_effective,dividend_yield_sustainable,buyback_yield,penetrating_yield,target_market_cap_dividend,target_price_dividend,target_market_cap_pen,target_price_pen
+000XXX,10,9,policy_min,0.4,7,2,5,6,0.5,8,6,4.0,10,100,1,0.04,0.05,,,,,,,,
