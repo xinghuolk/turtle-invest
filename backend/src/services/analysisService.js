@@ -69,7 +69,7 @@ async function getStockDetail(stockCode) {
 }
 
 /**
- * 获取净利润趋势（近5年）
+ * 获取净利润趋势（近5年，含回购数据）
  */
 async function getProfitTrend(stockCode) {
   const sql = `
@@ -79,7 +79,8 @@ async function getProfitTrend(stockCode) {
       net_profit,
       operating_cash_flow,
       free_cash_flow,
-      roe
+      roe,
+      buyback_amount
     FROM financial_statements
     WHERE stock_code = :stockCode
       AND report_type = 'annual'
@@ -130,27 +131,33 @@ async function getDividendHistory(stockCode) {
  * @param {number} totalShares - 总股本（亿股）
  * @param {number} targetYield - 目标股息率
  * @param {number} growthFactor - 增长系数
+ * @param {number} buybackAmount - 注销式回购金额（亿），MVP阶段默认为0
  */
-function calculateAcceptablePrice(netProfit, payoutRatio, totalShares, targetYield = 0.05, growthFactor = 0.8) {
+function calculateAcceptablePrice(netProfit, payoutRatio, totalShares, targetYield = 0.05, growthFactor = 0.8, buybackAmount = 0) {
   if (!netProfit || !totalShares || totalShares === 0) {
     return null;
   }
 
-  // 保守净利润 = 净利润 × 增长系数
+  // 1. 保守净利润 = 净利润 × 增长系数
   const conservativeProfit = netProfit * growthFactor;
 
-  // 预计分红 = 保守净利润 × 支付率
+  // 2. 预计分红 = 保守净利润 × 支付率
   const expectedDividend = conservativeProfit * (payoutRatio || 0.5);
 
-  // 每股分红
-  const dividendPerShare = expectedDividend / totalShares;
+  // 3. 总现金回报 = 预计分红 + 注销式回购
+  const totalReturn = expectedDividend + (buybackAmount || 0);
 
-  // 可接受价格 = 每股分红 / 目标股息率
+  // 4. 每股回报 = 总现金回报 / 总股本
+  const dividendPerShare = totalReturn / totalShares;
+
+  // 5. 可接受价格 = 每股回报 / 目标股息率
   const acceptablePrice = dividendPerShare / targetYield;
 
   return {
     conservativeProfit,
     expectedDividend,
+    buybackAmount: buybackAmount || 0,
+    totalReturn,
     dividendPerShare,
     acceptablePrice,
     targetYield,
@@ -176,13 +183,19 @@ function formatDetailResponse(detail, profitTrend, dividendHistory) {
     ? parseFloat(profitTrend[profitTrend.length - 1].net_profit) / 100000000
     : null;
 
-  // 计算默认可接受价格
+  // 获取最新年度回购金额（亿）
+  const latestBuyback = profitTrend.length > 0 && profitTrend[profitTrend.length - 1].buyback_amount
+    ? parseFloat(profitTrend[profitTrend.length - 1].buyback_amount) / 100000000
+    : 0;
+
+  // 计算默认可接受价格（自动使用回购数据）
   const valuation = calculateAcceptablePrice(
     latestProfit,
     detail.payout_ratio ? parseFloat(detail.payout_ratio) : 0.5,
     totalShares,
     0.05,  // 默认5%目标股息率
-    0.8    // 默认0.8增长系数
+    0.8,   // 默认0.8增长系数
+    latestBuyback  // 自动使用最新年度回购金额
   );
 
   return {
@@ -251,6 +264,8 @@ function formatDetailResponse(detail, profitTrend, dividendHistory) {
         growthFactor: valuation.growthFactor,
         conservativeProfit: valuation.conservativeProfit,
         expectedDividend: valuation.expectedDividend,
+        buybackAmount: valuation.buybackAmount,
+        totalReturn: valuation.totalReturn,
         dividendPerShare: valuation.dividendPerShare
       }
     } : null,
@@ -262,7 +277,8 @@ function formatDetailResponse(detail, profitTrend, dividendHistory) {
         netProfit: p.net_profit ? parseFloat(p.net_profit) : null,
         operatingCashFlow: p.operating_cash_flow ? parseFloat(p.operating_cash_flow) : null,
         freeCashFlow: p.free_cash_flow ? parseFloat(p.free_cash_flow) : null,
-        roe: p.roe ? parseFloat(p.roe) : null
+        roe: p.roe ? parseFloat(p.roe) : null,
+        buybackAmount: p.buyback_amount ? parseFloat(p.buyback_amount) : null
       })),
       dividendHistory: dividendHistory.map(d => ({
         year: d.dividend_year,
@@ -315,12 +331,18 @@ async function recalculateValuation(stockCode, targetYield, growthFactor) {
     ? parseFloat(profitTrend[profitTrend.length - 1].net_profit) / 100000000
     : null;
 
+  // 获取最新年度回购金额（亿）
+  const latestBuyback = profitTrend.length > 0 && profitTrend[profitTrend.length - 1].buyback_amount
+    ? parseFloat(profitTrend[profitTrend.length - 1].buyback_amount) / 100000000
+    : 0;
+
   const valuation = calculateAcceptablePrice(
     latestProfit,
     detail.payout_ratio ? parseFloat(detail.payout_ratio) : 0.5,
     totalShares,
     targetYield,
-    growthFactor
+    growthFactor,
+    latestBuyback  // 自动使用最新年度回购金额
   );
 
   return {
@@ -338,9 +360,170 @@ async function recalculateValuation(stockCode, targetYield, growthFactor) {
       growthFactor: valuation.growthFactor,
       conservativeProfit: valuation.conservativeProfit,
       expectedDividend: valuation.expectedDividend,
+      buybackAmount: valuation.buybackAmount,
+      totalReturn: valuation.totalReturn,
       dividendPerShare: valuation.dividendPerShare
     } : null
   };
+}
+
+/**
+ * 获取指定年份的财务数据
+ */
+async function getYearFinancials(stockCode, year) {
+  const sql = `
+    SELECT
+      report_year,
+      net_profit,
+      buyback_amount
+    FROM financial_statements
+    WHERE stock_code = :stockCode
+      AND report_type = 'annual'
+      AND report_year = :year
+    LIMIT 1
+  `;
+
+  const result = await sequelize.query(sql, {
+    replacements: { stockCode, year },
+    type: QueryTypes.SELECT
+  });
+
+  return result[0] || null;
+}
+
+/**
+ * 获取指定年份年末的行情数据
+ */
+async function getYearEndQuote(stockCode, year) {
+  const sql = `
+    SELECT
+      close_price,
+      total_market_cap,
+      trade_date
+    FROM daily_quotes
+    WHERE stock_code = :stockCode
+      AND EXTRACT(YEAR FROM trade_date) = :year
+    ORDER BY trade_date DESC
+    LIMIT 1
+  `;
+
+  const result = await sequelize.query(sql, {
+    replacements: { stockCode, year },
+    type: QueryTypes.SELECT
+  });
+
+  return result[0] || null;
+}
+
+/**
+ * 历史年份回测估值
+ * @param {string} stockCode - 股票代码
+ * @param {number} year - 回测年份
+ * @param {number} targetYield - 目标股息率
+ * @param {number} growthFactor - 增长系数
+ */
+async function backtestValuation(stockCode, year, targetYield = 0.05, growthFactor = 0.8) {
+  const [detail, financials, yearEndQuote] = await Promise.all([
+    getStockDetail(stockCode),
+    getYearFinancials(stockCode, year),
+    getYearEndQuote(stockCode, year)
+  ]);
+
+  if (!detail) {
+    return null;
+  }
+
+  if (!financials) {
+    return {
+      stockCode,
+      year,
+      error: `未找到${year}年的财务数据`
+    };
+  }
+
+  // 使用该年份年末的行情数据
+  const closePrice = yearEndQuote?.close_price ? parseFloat(yearEndQuote.close_price) : null;
+  let totalMarketCap = yearEndQuote?.total_market_cap ? parseFloat(yearEndQuote.total_market_cap) : null;
+
+  // 计算总股本（如果历史数据没有市值，使用当前股本）
+  let totalShares;
+  if (totalMarketCap && closePrice) {
+    totalShares = totalMarketCap / closePrice / 100000000;
+  } else if (detail.total_market_cap && detail.close_price) {
+    // 使用当前股本作为近似值
+    totalShares = parseFloat(detail.total_market_cap) / parseFloat(detail.close_price) / 100000000;
+  } else {
+    totalShares = null;
+  }
+
+  // 获取该年度净利润和回购金额（亿）
+  const netProfit = financials.net_profit
+    ? parseFloat(financials.net_profit) / 100000000
+    : null;
+  const buybackAmount = financials.buyback_amount
+    ? parseFloat(financials.buyback_amount) / 100000000
+    : 0;
+
+  // 获取当年的支付率（从calculated_indicators）
+  const payoutSql = `
+    SELECT payout_ratio FROM calculated_indicators
+    WHERE stock_code = :stockCode
+      AND EXTRACT(YEAR FROM calc_date) = :year
+    ORDER BY calc_date DESC LIMIT 1
+  `;
+  const payoutResult = await sequelize.query(payoutSql, {
+    replacements: { stockCode, year },
+    type: QueryTypes.SELECT
+  });
+  const payoutRatio = payoutResult[0]?.payout_ratio
+    ? parseFloat(payoutResult[0].payout_ratio)
+    : (detail.payout_ratio ? parseFloat(detail.payout_ratio) : 0.5);
+
+  const valuation = calculateAcceptablePrice(
+    netProfit,
+    payoutRatio,
+    totalShares,
+    targetYield,
+    growthFactor,
+    buybackAmount
+  );
+
+  return {
+    stockCode,
+    stockName: detail.stock_name,
+    year,
+    tradeDate: yearEndQuote?.trade_date || null,
+    currentPrice: closePrice,
+    acceptablePrice: valuation?.acceptablePrice || null,
+    priceDiff: valuation?.acceptablePrice && closePrice
+      ? closePrice - valuation.acceptablePrice
+      : null,
+    isOvervalued: valuation?.acceptablePrice && closePrice
+      ? closePrice > valuation.acceptablePrice
+      : null,
+    params: valuation ? {
+      targetYield: valuation.targetYield,
+      growthFactor: valuation.growthFactor,
+      netProfit,
+      payoutRatio,
+      conservativeProfit: valuation.conservativeProfit,
+      expectedDividend: valuation.expectedDividend,
+      buybackAmount: valuation.buybackAmount,
+      totalReturn: valuation.totalReturn,
+      totalShares,
+      dividendPerShare: valuation.dividendPerShare
+    } : null
+  };
+}
+
+/**
+ * 批量回测多个年份
+ */
+async function backtestMultipleYears(stockCode, years, targetYield = 0.05, growthFactor = 0.8) {
+  const results = await Promise.all(
+    years.map(year => backtestValuation(stockCode, year, targetYield, growthFactor))
+  );
+  return results.filter(r => r !== null);
 }
 
 module.exports = {
@@ -349,5 +532,7 @@ module.exports = {
   getDividendHistory,
   getFullAnalysis,
   recalculateValuation,
-  calculateAcceptablePrice
+  calculateAcceptablePrice,
+  backtestValuation,
+  backtestMultipleYears
 };

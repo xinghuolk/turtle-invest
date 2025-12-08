@@ -23,6 +23,7 @@ declare module 'vue-router/auto-routes' {
     '/app': RouteRecordInfo<'/app', '/app', Record<never, never>, Record<never, never>>,
     '/app/': RouteRecordInfo<'/app/', '/app', Record<never, never>, Record<never, never>>,
     '/app/screen': RouteRecordInfo<'/app/screen', '/app/screen', Record<never, never>, Record<never, never>>,
+    '/app/stock/[code]': RouteRecordInfo<'/app/stock/[code]', '/app/stock/:code', { code: ParamValue<true> }, { code: ParamValue<false> }>,
     '/auth': RouteRecordInfo<'/auth', '/auth', Record<never, never>, Record<never, never>>,
     '/auth/': RouteRecordInfo<'/auth/', '/auth', Record<never, never>, Record<never, never>>,
     '/auth/signup': RouteRecordInfo<'/auth/signup', '/auth/signup', Record<never, never>, Record<never, never>>,

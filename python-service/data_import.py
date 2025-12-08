@@ -388,8 +388,17 @@ def import_dividend_records(code, name):
         return 0
 
 
+def to_python_type(val):
+    """将numpy类型转换为Python原生类型"""
+    if val is None or pd.isna(val):
+        return None
+    if hasattr(val, 'item'):  # numpy类型
+        return val.item()
+    return val
+
+
 def import_realtime_quotes():
-    """导入A股实时行情（用于获取市值、PE、PB等）"""
+    """导入A股实时行情（用于获取市值、PE、PB、股本等）"""
     print("\n=== 获取A股实时行情数据 ===")
 
     try:
@@ -412,7 +421,16 @@ def import_realtime_quotes():
             row = stock_row.iloc[0]
 
             try:
-                update_sql = """
+                total_market_cap = to_python_type(row.get('总市值', None))
+                close_price = to_python_type(row.get('最新价', None))
+
+                # 计算总股本 = 总市值 / 股价
+                total_shares = None
+                if total_market_cap and close_price and close_price > 0:
+                    total_shares = int(total_market_cap / close_price)
+
+                # 更新 daily_quotes 表
+                update_quotes_sql = """
                     UPDATE daily_quotes
                     SET total_market_cap = %s,
                         float_market_cap = %s,
@@ -422,23 +440,35 @@ def import_realtime_quotes():
                         SELECT MAX(trade_date) FROM daily_quotes WHERE stock_code = %s
                     )
                 """
-                cur.execute(update_sql, (
-                    row.get('总市值', None),
-                    row.get('流通市值', None),
-                    row.get('市盈率-动态', None),
-                    row.get('市净率', None),
+                cur.execute(update_quotes_sql, (
+                    total_market_cap,
+                    to_python_type(row.get('流通市值', None)),
+                    to_python_type(row.get('市盈率-动态', None)),
+                    to_python_type(row.get('市净率', None)),
                     code,
                     code
                 ))
+
+                # 更新 stocks 表的 total_shares
+                if total_shares:
+                    update_stocks_sql = """
+                        UPDATE stocks
+                        SET total_shares = %s,
+                            updated_at = CURRENT_TIMESTAMP
+                        WHERE stock_code = %s
+                    """
+                    cur.execute(update_stocks_sql, (total_shares, code))
+
                 updated += 1
             except Exception as e:
+                print(f"  {code} 更新失败: {e}")
                 continue
 
         conn.commit()
         cur.close()
         conn.close()
 
-        print(f"✅ 更新 {updated} 只A股的市值数据")
+        print(f"✅ 更新 {updated} 只A股的市值和股本数据")
 
     except Exception as e:
         print(f"❌ 获取A股实时行情失败: {e}")
@@ -736,6 +766,260 @@ def import_hk_dividend(code, name):
         return 0
 
 
+def import_hk_realtime_quotes():
+    """导入港股财务指标（用于获取市值、PE、PB、股本等）
+
+    注意：stock_hk_spot_em() 不包含市值字段，需要使用 stock_hk_financial_indicator_em()
+    """
+    print("\n=== 获取港股财务指标数据 ===")
+
+    conn = get_db_connection()
+    cur = conn.cursor()
+
+    updated = 0
+
+    for code, info in HK_STOCKS.items():
+        try:
+            print(f"  获取 {code} {info['name']} 财务指标...", end=' ')
+
+            # 使用财务指标接口获取市值、股本、PE、PB
+            df = ak.stock_hk_financial_indicator_em(symbol=code)
+
+            if df is None or len(df) == 0:
+                print("无数据")
+                continue
+
+            # 提取关键字段
+            total_market_cap = to_python_type(df['总市值(港元)'].values[0] if '总市值(港元)' in df.columns else None)
+            total_shares = to_python_type(df['已发行股本(股)'].values[0] if '已发行股本(股)' in df.columns else None)
+            pe_ttm = to_python_type(df['市盈率'].values[0] if '市盈率' in df.columns else None)
+            pb = to_python_type(df['市净率'].values[0] if '市净率' in df.columns else None)
+
+            # 转换股本为整数
+            if total_shares:
+                total_shares = int(total_shares)
+
+            # 更新 daily_quotes 表
+            update_quotes_sql = """
+                UPDATE daily_quotes
+                SET total_market_cap = %s,
+                    pe_ttm = %s,
+                    pb = %s
+                WHERE stock_code = %s AND trade_date = (
+                    SELECT MAX(trade_date) FROM daily_quotes WHERE stock_code = %s
+                )
+            """
+            cur.execute(update_quotes_sql, (
+                total_market_cap,
+                pe_ttm,
+                pb,
+                code,
+                code
+            ))
+
+            # 更新 stocks 表的 total_shares
+            if total_shares:
+                update_stocks_sql = """
+                    UPDATE stocks
+                    SET total_shares = %s,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE stock_code = %s
+                """
+                cur.execute(update_stocks_sql, (total_shares, code))
+
+            updated += 1
+            print(f"✓ 市值={total_market_cap}, 股本={total_shares}, PE={pe_ttm}, PB={pb}")
+
+            time.sleep(0.5)  # 避免请求过快
+
+        except Exception as e:
+            print(f"✗ 失败: {e}")
+            continue
+
+    conn.commit()
+    cur.close()
+    conn.close()
+
+    print(f"✅ 更新 {updated} 只港股的市值和股本数据")
+
+
+def import_hk_buyback_data():
+    """导入港股回购数据（从现金流量表获取多年历史数据）"""
+    print("\n=== 获取港股回购数据 ===")
+
+    conn = get_db_connection()
+    cur = conn.cursor()
+
+    updated = 0
+
+    for code, info in HK_STOCKS.items():
+        try:
+            print(f"  获取 {code} {info['name']} 回购数据...", end=' ')
+
+            # 从现金流量表获取回购数据
+            df = ak.stock_financial_hk_report_em(stock=code, symbol='现金流量表')
+
+            if df is None or len(df) == 0:
+                print("无数据")
+                continue
+
+            # 提取回购股份数据
+            buyback_df = df[df['STD_ITEM_NAME'] == '回购股份'][['REPORT_DATE', 'AMOUNT']].copy()
+
+            if len(buyback_df) == 0:
+                print("无回购记录")
+                continue
+
+            # 更新每年的回购数据到 financial_statements 表
+            years_updated = 0
+            for _, row in buyback_df.iterrows():
+                report_date = row['REPORT_DATE']
+                amount = row['AMOUNT']
+
+                if pd.isna(amount) or amount == 0:
+                    continue
+
+                # 提取年份
+                if hasattr(report_date, 'year'):
+                    year = report_date.year
+                else:
+                    year = int(str(report_date)[:4])
+
+                # 回购金额取绝对值（现金流出为负数）
+                buyback_amount = abs(to_python_type(amount))
+
+                # 更新到 financial_statements 表
+                update_sql = """
+                    UPDATE financial_statements
+                    SET buyback_amount = %s,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE stock_code = %s AND report_year = %s
+                """
+                cur.execute(update_sql, (buyback_amount, code, year))
+
+                if cur.rowcount > 0:
+                    years_updated += 1
+
+            conn.commit()
+            updated += 1
+            print(f"✓ 更新 {years_updated} 年回购数据")
+
+            time.sleep(0.5)  # 避免请求过快
+
+        except Exception as e:
+            print(f"✗ 失败: {e}")
+            continue
+
+    cur.close()
+    conn.close()
+
+    print(f"✅ 更新 {updated} 只港股的回购数据")
+
+
+def import_a_stock_buyback_data():
+    """导入A股回购数据（从股本结构变动获取历史回购记录）
+
+    数据来源: stock_zh_a_gbjg_em (股本结构)
+    计算方法: 回购股数 = 上期总股本 - 本期总股本
+              回购金额 = 回购股数 × 当日股价
+    """
+    print("\n=== 获取A股回购数据 ===")
+
+    conn = get_db_connection()
+    cur = conn.cursor()
+
+    updated = 0
+
+    for code, info in A_STOCKS.items():
+        try:
+            # 构造股票代码格式
+            market = 'SH' if code.startswith('6') else 'SZ'
+            symbol = f"{code}.{market}"
+
+            print(f"  获取 {code} {info['name']} 股本结构...", end=' ')
+
+            # 获取股本结构数据
+            df = ak.stock_zh_a_gbjg_em(symbol=symbol)
+
+            if df is None or len(df) == 0:
+                print("无数据")
+                continue
+
+            # 筛选回购记录
+            buyback_records = df[df['变动原因'].str.contains('回购', na=False)]
+
+            if len(buyback_records) == 0:
+                print("无回购记录")
+                continue
+
+            years_updated = 0
+            for idx in buyback_records.index:
+                row = df.loc[idx]
+                date_str = str(row['变更日期'])
+                current_shares = row['总股本']
+
+                # 找到上一条记录计算回购股数
+                prev_idx = idx + 1
+                if prev_idx >= len(df):
+                    continue
+
+                prev_shares = to_python_type(df.iloc[prev_idx]['总股本'])
+                current_shares = to_python_type(current_shares)
+                buyback_shares = prev_shares - current_shares
+
+                if buyback_shares is None or buyback_shares <= 0:
+                    continue
+
+                # 提取年份
+                year = int(date_str[:4])
+
+                # 从数据库获取当日或最近的股价
+                cur.execute("""
+                    SELECT close_price FROM daily_quotes
+                    WHERE stock_code = %s AND trade_date <= %s
+                    ORDER BY trade_date DESC LIMIT 1
+                """, (code, date_str))
+
+                price_row = cur.fetchone()
+                if price_row and price_row[0]:
+                    price = float(price_row[0])
+                    buyback_amount = buyback_shares * price
+                else:
+                    # 如果没有股价数据，使用估算（假设每股30元）
+                    buyback_amount = buyback_shares * 30
+
+                # 更新到 financial_statements 表
+                update_sql = """
+                    UPDATE financial_statements
+                    SET buyback_amount = COALESCE(buyback_amount, 0) + %s,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE stock_code = %s AND report_year = %s
+                """
+                cur.execute(update_sql, (buyback_amount, code, year))
+
+                if cur.rowcount > 0:
+                    years_updated += 1
+
+            conn.commit()
+
+            if years_updated > 0:
+                updated += 1
+                print(f"✓ 更新 {years_updated} 年回购数据")
+            else:
+                print("无匹配财务年份")
+
+            time.sleep(0.5)  # 避免请求过快
+
+        except Exception as e:
+            print(f"✗ 失败: {e}")
+            continue
+
+    cur.close()
+    conn.close()
+
+    print(f"✅ 更新 {updated} 只A股的回购数据")
+
+
 def update_sync_status(sync_type, status, records=0, error=None):
     """更新同步状态"""
     conn = get_db_connection()
@@ -827,6 +1111,9 @@ def main():
         count = import_hk_dividend(code, info['name'])
         dividend_count += count
         time.sleep(0.5)
+
+    # 9. 获取港股实时行情更新市值
+    import_hk_realtime_quotes()
 
     # 更新同步状态
     update_sync_status('daily_quotes', 'success', quotes_count)
