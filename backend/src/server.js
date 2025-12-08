@@ -2,6 +2,7 @@ const express = require('express');
 const cors = require('cors');
 const { sequelize } = require('./config/database');
 const { redis } = require('./config/redis');
+const { generalLimiter } = require('./middleware/rateLimiter');
 const healthRoutes = require('./routes/health');
 const screenRoutes = require('./routes/screen');
 const analysisRoutes = require('./routes/analysis');
@@ -14,6 +15,9 @@ const PORT = process.env.PORT || 3500;
 // 中间件
 app.use(cors());
 app.use(express.json());
+
+// Rate Limiting - 应用通用限制器（15分钟100次请求）
+app.use('/api', generalLimiter);
 
 // 路由
 app.use('/api', healthRoutes);
