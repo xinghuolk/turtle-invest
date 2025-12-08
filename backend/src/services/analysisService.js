@@ -535,6 +535,96 @@ async function backtestMultipleYears(stockCode, years, targetYield = 0.05, growt
   return results.filter(r => r !== null);
 }
 
+/**
+ * 敏感性分析：生成目标价矩阵
+ * @param {string} stockCode - 股票代码
+ * @param {number} targetYield - 目标股息率（默认5%）
+ * @param {number} baseGrowthFactor - 基准增长系数（默认0.8）
+ */
+async function sensitivityAnalysis(stockCode, targetYield = 0.05, baseGrowthFactor = 0.8) {
+  // 获取基础数据
+  const detail = await getStockDetail(stockCode);
+  const profitTrend = await getProfitTrend(stockCode);
+
+  if (!detail || profitTrend.length === 0) {
+    return null;
+  }
+
+  // 计算总股本
+  const totalShares = detail.total_market_cap && detail.close_price
+    ? detail.total_market_cap / detail.close_price / 100000000
+    : null;
+
+  // 获取最新年度净利润和回购金额
+  const latestProfit = parseFloat(profitTrend[profitTrend.length - 1].net_profit) / 100000000;
+  const latestBuyback = profitTrend[profitTrend.length - 1].buyback_amount
+    ? parseFloat(profitTrend[profitTrend.length - 1].buyback_amount) / 100000000
+    : 0;
+
+  const payoutRatio = detail.payout_ratio ? parseFloat(detail.payout_ratio) : 0.5;
+
+  // 定义变化范围
+  const profitVariations = [-20, -10, 0, 10, 20]; // 利润变化百分比
+  const payoutVariations = [-10, -5, 0, 5, 10];   // 派息率变化百分点
+
+  // 生成目标价矩阵
+  const targetPriceMatrix = [];
+
+  profitVariations.forEach(profitChange => {
+    const row = [];
+
+    payoutVariations.forEach(payoutChange => {
+      // 调整后的净利润
+      const adjustedProfit = latestProfit * (1 + profitChange / 100);
+
+      // 调整后的派息率（注意：这里是百分点变化，不是百分比变化）
+      const adjustedPayoutRatio = Math.max(0, Math.min(1, payoutRatio + payoutChange / 100));
+
+      // 计算目标价格
+      const valuation = calculateAcceptablePrice(
+        adjustedProfit,
+        adjustedPayoutRatio,
+        totalShares,
+        targetYield,
+        baseGrowthFactor,
+        latestBuyback
+      );
+
+      row.push(valuation ? valuation.acceptablePrice : null);
+    });
+
+    targetPriceMatrix.push(row);
+  });
+
+  // 计算基准价格（无变化时）
+  const baseValuation = calculateAcceptablePrice(
+    latestProfit,
+    payoutRatio,
+    totalShares,
+    targetYield,
+    baseGrowthFactor,
+    latestBuyback
+  );
+
+  return {
+    stockCode,
+    stockName: detail.stock_name,
+    currentPrice: detail.close_price ? parseFloat(detail.close_price) : null,
+    basePrice: baseValuation ? baseValuation.acceptablePrice : null,
+    profitVariations,
+    payoutVariations,
+    targetPriceMatrix,
+    params: {
+      latestProfit,
+      payoutRatio,
+      targetYield,
+      growthFactor: baseGrowthFactor,
+      totalShares,
+      buybackAmount: latestBuyback
+    }
+  };
+}
+
 module.exports = {
   getStockDetail,
   getProfitTrend,
@@ -543,5 +633,6 @@ module.exports = {
   recalculateValuation,
   calculateAcceptablePrice,
   backtestValuation,
-  backtestMultipleYears
+  backtestMultipleYears,
+  sensitivityAnalysis
 };

@@ -207,4 +207,70 @@ router.post('/analysis/:stockCode/backtest', async (req, res) => {
   }
 });
 
+/**
+ * GET /api/analysis/:stockCode/sensitivity
+ * 敏感性分析：生成目标价矩阵
+ */
+router.get('/analysis/:stockCode/sensitivity', async (req, res) => {
+  try {
+    const { stockCode } = req.params;
+    const { targetYield, growthFactor } = req.query;
+
+    // 解析参数
+    const parsedTargetYield = targetYield ? parseFloat(targetYield) : 0.05;
+    const parsedGrowthFactor = growthFactor ? parseFloat(growthFactor) : 0.8;
+
+    // 参数验证
+    if (parsedTargetYield < 0.01 || parsedTargetYield > 0.2) {
+      return res.status(400).json({
+        success: false,
+        error: {
+          code: 'INVALID_PARAM',
+          message: '目标股息率应在1%-20%之间'
+        }
+      });
+    }
+
+    if (parsedGrowthFactor < 0 || parsedGrowthFactor > 2) {
+      return res.status(400).json({
+        success: false,
+        error: {
+          code: 'INVALID_PARAM',
+          message: '增长系数应在0-2之间'
+        }
+      });
+    }
+
+    const sensitivity = await analysisService.sensitivityAnalysis(
+      stockCode,
+      parsedTargetYield,
+      parsedGrowthFactor
+    );
+
+    if (!sensitivity) {
+      return res.status(404).json({
+        success: false,
+        error: {
+          code: 'STOCK_NOT_FOUND',
+          message: `未找到股票: ${stockCode}`
+        }
+      });
+    }
+
+    res.json({
+      success: true,
+      data: sensitivity
+    });
+  } catch (error) {
+    console.error('Sensitivity analysis error:', error);
+    res.status(500).json({
+      success: false,
+      error: {
+        code: 'SENSITIVITY_ERROR',
+        message: error.message
+      }
+    });
+  }
+});
+
 module.exports = router;

@@ -68,6 +68,14 @@ export const stockApi = {
   }) {
     return apiClient.post(`/analysis/${stockCode}/valuation`, params)
   },
+
+  // 敏感性分析
+  sensitivity(stockCode: string, params?: {
+    targetYield?: number
+    growthFactor?: number
+  }) {
+    return apiClient.get(`/analysis/${stockCode}/sensitivity`, { params })
+  },
 }
 
 export default apiClient
