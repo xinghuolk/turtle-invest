@@ -22,6 +22,10 @@ const growthFactor = ref(0.8)
 const valuationLoading = ref(false)
 const customValuation = ref<any>(null)
 
+// 敏感性分析数据
+const sensitivityData = ref<any>(null)
+const sensitivityLoading = ref(false)
+
 // 加载股票数据
 async function loadStockData() {
   loading.value = true
@@ -31,6 +35,8 @@ async function loadStockData() {
     const response = await stockApi.analysis(stockCode.value)
     if (response.success) {
       stockData.value = response.data
+      // 加载完基础数据后，加载敏感性分析
+      loadSensitivityAnalysis()
     } else {
       error.value = response.error?.message || '加载失败'
     }
@@ -38,6 +44,24 @@ async function loadStockData() {
     error.value = e.message || '网络错误'
   } finally {
     loading.value = false
+  }
+}
+
+// 加载敏感性分析数据
+async function loadSensitivityAnalysis() {
+  sensitivityLoading.value = true
+  try {
+    const response = await stockApi.sensitivity(stockCode.value, {
+      targetYield: targetYield.value / 100,
+      growthFactor: growthFactor.value
+    })
+    if (response.success) {
+      sensitivityData.value = response.data
+    }
+  } catch (e) {
+    console.error('加载敏感性分析失败:', e)
+  } finally {
+    sensitivityLoading.value = false
   }
 }
 
@@ -192,10 +216,75 @@ const dividendChartOptions = computed(() => {
   }
 })
 
+// 敏感性分析热力图配置
+const heatmapChartOptions = computed(() => {
+  if (!sensitivityData.value) return null
+
+  const { profitVariations, payoutVariations, targetPriceMatrix, currentPrice } = sensitivityData.value
+
+  // 准备热力图数据
+  const series = profitVariations.map((profitChange: number, rowIndex: number) => ({
+    name: `利润${profitChange >= 0 ? '+' : ''}${profitChange}%`,
+    data: payoutVariations.map((payoutChange: number, colIndex: number) => {
+      const price = targetPriceMatrix[rowIndex][colIndex]
+      return {
+        x: `派息${payoutChange >= 0 ? '+' : ''}${payoutChange}pp`,
+        y: price ? price.toFixed(2) : 0
+      }
+    })
+  }))
+
+  return {
+    series,
+    chart: {
+      type: 'heatmap',
+      height: 400,
+      toolbar: { show: false }
+    },
+    dataLabels: {
+      enabled: true,
+      style: { fontSize: '11px', fontWeight: 'bold' }
+    },
+    colors: ['#008FFB'],
+    xaxis: {
+      type: 'category',
+      title: { text: '派息率变化（百分点）' }
+    },
+    yaxis: {
+      title: { text: '' }
+    },
+    plotOptions: {
+      heatmap: {
+        shadeIntensity: 0.5,
+        colorScale: {
+          ranges: [
+            { from: 0, to: currentPrice * 0.7, color: '#00A100', name: '严重低估' },
+            { from: currentPrice * 0.7, to: currentPrice * 0.85, color: '#128FD9', name: '低估' },
+            { from: currentPrice * 0.85, to: currentPrice * 1.15, color: '#FFB200', name: '合理' },
+            { from: currentPrice * 1.15, to: currentPrice * 1.5, color: '#FF4560', name: '高估' },
+            { from: currentPrice * 1.5, to: currentPrice * 10, color: '#B00020', name: '严重高估' }
+          ]
+        }
+      }
+    },
+    tooltip: {
+      y: {
+        formatter: (value: number) => `¥${value.toFixed(2)}`
+      }
+    },
+    title: {
+      text: `当前价格: ¥${currentPrice?.toFixed(2) || '-'}`,
+      align: 'center',
+      style: { fontSize: '14px', fontWeight: 'normal' }
+    }
+  }
+})
+
 // 监听参数变化
 watch([targetYield, growthFactor], () => {
   if (stockData.value) {
     recalculateValuation()
+    loadSensitivityAnalysis()
   }
 }, { debounce: 500 } as any)
 
@@ -597,6 +686,88 @@ onMounted(() => {
                 />
                 <div v-else class="has-text-centered py-5 has-text-grey">暂无数据</div>
               </div>
+            </div>
+          </VCard>
+        </div>
+      </div>
+
+      <!-- 敏感性分析热力图 -->
+      <div class="columns">
+        <div class="column is-12">
+          <VCard>
+            <template #header>
+              <div class="is-flex is-justify-content-space-between is-align-items-center">
+                <h3 class="title is-5 mb-0">敏感性分析 - 目标价矩阵</h3>
+                <span v-if="sensitivityLoading" class="tag is-loading">加载中...</span>
+              </div>
+            </template>
+
+            <div v-if="heatmapChartOptions">
+              <div class="content mb-4">
+                <p class="is-size-7 has-text-grey">
+                  <strong>说明：</strong>展示不同利润增长率和派息率假设下的目标价格。颜色越绿表示越低估，越红表示越高估。
+                </p>
+                <div class="tags">
+                  <span class="tag is-success is-light">严重低估 (&lt;70%)</span>
+                  <span class="tag is-info is-light">低估 (70%-85%)</span>
+                  <span class="tag is-warning is-light">合理 (85%-115%)</span>
+                  <span class="tag is-danger is-light">高估 (115%-150%)</span>
+                  <span class="tag is-danger">严重高估 (&gt;150%)</span>
+                </div>
+              </div>
+
+              <VueApexCharts
+                type="heatmap"
+                height="400"
+                :options="heatmapChartOptions"
+                :series="heatmapChartOptions.series"
+              />
+
+              <!-- 基准价格说明 -->
+              <div v-if="sensitivityData" class="mt-4 p-3" style="background-color: #f5f5f5; border-radius: 4px;">
+                <div class="columns is-mobile">
+                  <div class="column">
+                    <p class="is-size-7 has-text-grey mb-1">基准目标价</p>
+                    <p class="is-size-5 has-text-weight-bold has-text-primary">
+                      ¥{{ formatNumber(sensitivityData.basePrice) }}
+                    </p>
+                  </div>
+                  <div class="column">
+                    <p class="is-size-7 has-text-grey mb-1">当前价格</p>
+                    <p class="is-size-5 has-text-weight-bold">
+                      ¥{{ formatNumber(sensitivityData.currentPrice) }}
+                    </p>
+                  </div>
+                  <div class="column">
+                    <p class="is-size-7 has-text-grey mb-1">价格差异</p>
+                    <p
+                      class="is-size-5 has-text-weight-bold"
+                      :class="sensitivityData.currentPrice > sensitivityData.basePrice ? 'has-text-danger' : 'has-text-success'"
+                    >
+                      {{ sensitivityData.currentPrice > sensitivityData.basePrice ? '高估' : '低估' }}
+                      ¥{{ formatNumber(Math.abs(sensitivityData.currentPrice - sensitivityData.basePrice)) }}
+                    </p>
+                  </div>
+                  <div class="column">
+                    <p class="is-size-7 has-text-grey mb-1">偏离比例</p>
+                    <p
+                      class="is-size-5 has-text-weight-bold"
+                      :class="sensitivityData.currentPrice > sensitivityData.basePrice ? 'has-text-danger' : 'has-text-success'"
+                    >
+                      {{ formatNumber((sensitivityData.currentPrice / sensitivityData.basePrice - 1) * 100) }}%
+                    </p>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div v-else-if="sensitivityLoading" class="has-text-centered py-6">
+              <span class="loader is-loading"></span>
+              <p class="mt-4 has-text-grey">正在分析...</p>
+            </div>
+
+            <div v-else class="has-text-centered py-6 has-text-grey">
+              暂无敏感性分析数据
             </div>
           </VCard>
         </div>
