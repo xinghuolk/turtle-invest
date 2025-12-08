@@ -3,6 +3,7 @@ const cors = require('cors');
 const { sequelize } = require('./config/database');
 const { redis } = require('./config/redis');
 const { generalLimiter } = require('./middleware/rateLimiter');
+const { AppError } = require('./utils/errors');
 const healthRoutes = require('./routes/health');
 const screenRoutes = require('./routes/screen');
 const analysisRoutes = require('./routes/analysis');
@@ -24,16 +25,52 @@ app.use('/api', healthRoutes);
 app.use('/api', screenRoutes);
 app.use('/api', analysisRoutes);
 
-// 错误处理中间件
-app.use((err, req, res, next) => {
-  console.error(err.stack);
-  res.status(500).json({
+// 404处理
+app.use((req, res) => {
+  res.status(404).json({
     success: false,
     error: {
-      code: 'INTERNAL_ERROR',
-      message: process.env.NODE_ENV === 'development' ? err.message : '服务器内部错误'
+      code: 'NOT_FOUND',
+      message: '请求的资源不存在'
     }
   });
+});
+
+// 错误处理中间件
+app.use((err, req, res, next) => {
+  // 记录完整错误到日志（包含敏感信息）
+  console.error('Error occurred:', {
+    message: err.message,
+    code: err.code,
+    stack: process.env.NODE_ENV === 'development' ? err.stack : undefined,
+    path: req.path,
+    method: req.method,
+    timestamp: new Date().toISOString()
+  });
+
+  // 确定HTTP状态码
+  const statusCode = err.statusCode || err.status || 500;
+
+  // 构建用户安全的错误响应
+  const errorResponse = {
+    success: false,
+    error: {
+      code: err.code || 'INTERNAL_ERROR',
+      message: err.isOperational && err.userMessage
+        ? err.userMessage  // 使用自定义的用户消息
+        : (statusCode >= 500 ? '服务器内部错误，请稍后重试' : err.message)
+    }
+  };
+
+  // 仅在开发环境添加调试信息
+  if (process.env.NODE_ENV === 'development' && !err.isOperational) {
+    errorResponse.error.debug = {
+      originalMessage: err.message,
+      stack: err.stack?.split('\n').slice(0, 3)  // 只返回前3行堆栈
+    };
+  }
+
+  res.status(statusCode).json(errorResponse);
 });
 
 // 启动服务器
