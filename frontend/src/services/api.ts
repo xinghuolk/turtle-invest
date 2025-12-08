@@ -60,6 +60,14 @@ export const stockApi = {
   analysis(stockCode: string) {
     return apiClient.get(`/analysis/${stockCode}`)
   },
+
+  // 重新计算估值
+  valuation(stockCode: string, params: {
+    targetYield: number
+    growthFactor: number
+  }) {
+    return apiClient.post(`/analysis/${stockCode}/valuation`, params)
+  },
 }
 
 export default apiClient
