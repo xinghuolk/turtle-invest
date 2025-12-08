@@ -198,6 +198,15 @@ function formatDetailResponse(detail, profitTrend, dividendHistory) {
     latestBuyback  // 自动使用最新年度回购金额
   );
 
+  // 计算市盈率（如果数据库没有）
+  let peTtm = detail.pe_ttm ? parseFloat(detail.pe_ttm) : null;
+  if (!peTtm && profitTrend.length > 0 && detail.total_market_cap) {
+    const latestNetProfit = parseFloat(profitTrend[profitTrend.length - 1].net_profit);
+    if (latestNetProfit > 0) {
+      peTtm = parseFloat(detail.total_market_cap) / latestNetProfit;
+    }
+  }
+
   return {
     // 基础信息
     basicInfo: {
@@ -213,7 +222,7 @@ function formatDetailResponse(detail, profitTrend, dividendHistory) {
       closePrice: detail.close_price ? parseFloat(detail.close_price) : null,
       totalMarketCap: detail.total_market_cap ? parseFloat(detail.total_market_cap) : null,
       totalShares: totalShares,
-      peTtm: detail.pe_ttm ? parseFloat(detail.pe_ttm) : null,
+      peTtm,
       pb: detail.pb ? parseFloat(detail.pb) : null,
       quoteDate: detail.quote_date
     },

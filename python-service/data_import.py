@@ -443,7 +443,7 @@ def import_realtime_quotes():
                 cur.execute(update_quotes_sql, (
                     total_market_cap,
                     to_python_type(row.get('流通市值', None)),
-                    to_python_type(row.get('市盈率-动态', None)),
+                    to_python_type(row.get('市盈率', None)),  # 修正字段名
                     to_python_type(row.get('市净率', None)),
                     code,
                     code

@@ -154,9 +154,15 @@ onMounted(() => {
         <div class="column is-4">
           <VCard>
             <div class="has-text-centered">
-              <p class="has-text-grey mb-2">穿透回报率</p>
+              <p class="has-text-grey mb-2">
+                穿透回报率
+                <span class="tag is-info is-light ml-1">综合收益率</span>
+              </p>
               <p class="is-size-2 has-text-primary has-text-weight-bold">
                 {{ formatNumber(stockData.coreIndicators.penetratingYield) }}%
+              </p>
+              <p class="is-size-7 has-text-grey mt-2">
+                股息率 {{ formatNumber(stockData.coreIndicators.dividendYield) }}% + 回购收益
               </p>
             </div>
           </VCard>
@@ -167,6 +173,9 @@ onMounted(() => {
               <p class="has-text-grey mb-2">现金股息率</p>
               <p class="is-size-2 has-text-success has-text-weight-bold">
                 {{ formatNumber(stockData.coreIndicators.dividendYield) }}%
+              </p>
+              <p class="is-size-7 has-text-grey mt-2">
+                支付率 {{ formatNumber((stockData.coreIndicators.payoutRatio || 0) * 100) }}%
               </p>
             </div>
           </VCard>
@@ -181,6 +190,9 @@ onMounted(() => {
                 'has-text-danger': stockData.healthScores.total < 50
               }">
                 {{ stockData.healthScores.total || '-' }}
+              </p>
+              <p class="is-size-7 has-text-grey mt-2">
+                {{ stockData.cashHealth.flag }}
               </p>
             </div>
           </VCard>
@@ -229,21 +241,42 @@ onMounted(() => {
             </template>
 
             <div class="columns is-multiline">
-              <div class="column is-6">
+              <div class="column is-4">
                 <p class="has-text-grey is-size-7">总市值</p>
                 <p class="has-text-weight-bold">{{ formatMarketCap(stockData.quote.totalMarketCap) }}</p>
               </div>
-              <div class="column is-6">
-                <p class="has-text-grey is-size-7">市盈率(PE)</p>
-                <p class="has-text-weight-bold">{{ formatNumber(stockData.quote.peTtm) || '-' }}</p>
+              <div class="column is-4">
+                <p class="has-text-grey is-size-7">总股本</p>
+                <p class="has-text-weight-bold">{{ formatNumber(stockData.quote.totalShares) }}亿股</p>
               </div>
-              <div class="column is-6">
+              <div class="column is-4">
+                <p class="has-text-grey is-size-7">市盈率(PE)</p>
+                <p class="has-text-weight-bold">
+                  {{ stockData.quote.peTtm ? formatNumber(stockData.quote.peTtm) :
+                     (stockData.historicalData.profitTrend.length > 0 && stockData.quote.totalMarketCap
+                      ? formatNumber(stockData.quote.totalMarketCap / stockData.historicalData.profitTrend[stockData.historicalData.profitTrend.length - 1].netProfit)
+                      : '-') }}
+                </p>
+              </div>
+              <div class="column is-4">
+                <p class="has-text-grey is-size-7">去年净利润</p>
+                <p class="has-text-weight-bold has-text-success">
+                  {{ stockData.historicalData.profitTrend.length > 0
+                    ? formatBillion(stockData.historicalData.profitTrend[stockData.historicalData.profitTrend.length - 1].netProfit)
+                    : '-' }}
+                </p>
+              </div>
+              <div class="column is-4">
                 <p class="has-text-grey is-size-7">股息支付率</p>
                 <p class="has-text-weight-bold">{{ formatNumber((stockData.coreIndicators.payoutRatio || 0) * 100) }}%</p>
               </div>
-              <div class="column is-6">
-                <p class="has-text-grey is-size-7">盈利质量</p>
-                <p class="has-text-weight-bold">{{ formatNumber(stockData.coreIndicators.profitQuality) }}</p>
+              <div class="column is-4">
+                <p class="has-text-grey is-size-7">注销式回购</p>
+                <p class="has-text-weight-bold has-text-info">
+                  {{ stockData.valuation?.params?.buybackAmount
+                    ? formatBillion(stockData.valuation.params.buybackAmount * 100000000)
+                    : '0亿' }}
+                </p>
               </div>
             </div>
           </VCard>
