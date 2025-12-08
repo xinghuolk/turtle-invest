@@ -5,24 +5,16 @@
 const express = require('express');
 const router = express.Router();
 const analysisService = require('../services/analysisService');
+const { validateStockCode } = require('../utils/validator');
 
 /**
  * GET /api/analysis/:stockCode
  * 获取股票完整分析
  */
-router.get('/analysis/:stockCode', async (req, res) => {
+router.get('/analysis/:stockCode', async (req, res, next) => {
   try {
-    const { stockCode } = req.params;
-
-    if (!stockCode) {
-      return res.status(400).json({
-        success: false,
-        error: {
-          code: 'INVALID_PARAM',
-          message: '股票代码不能为空'
-        }
-      });
-    }
+    // 验证和清理输入
+    const stockCode = validateStockCode(req.params.stockCode);
 
     const analysis = await analysisService.getFullAnalysis(stockCode);
 
@@ -41,14 +33,8 @@ router.get('/analysis/:stockCode', async (req, res) => {
       data: analysis
     });
   } catch (error) {
-    console.error('Analysis error:', error);
-    res.status(500).json({
-      success: false,
-      error: {
-        code: 'ANALYSIS_ERROR',
-        message: error.message
-      }
-    });
+    // 将错误传递给Express错误处理中间件
+    next(error);
   }
 });
 

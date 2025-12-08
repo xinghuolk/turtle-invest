@@ -21,12 +21,12 @@ function validateStockCode(stockCode) {
   const trimmed = stockCode.trim();
 
   // 股票代码格式：6位数字 + 可选的 .SH 或 .SZ
-  const stockCodePattern = /^\d{6}(\.(SH|SZ))?$/;
+  const stockCodePattern = /^\d{5,6}(\.(SH|SZ))?$/;
 
   if (!stockCodePattern.test(trimmed)) {
     throw new ValidationError(
       `Invalid stock code format: ${stockCode}`,
-      '股票代码格式不正确（应为6位数字，如600000.SH）'
+      '股票代码格式不正确（应为5-6位数字，如00001或600000.SH）'
     );
   }
 
