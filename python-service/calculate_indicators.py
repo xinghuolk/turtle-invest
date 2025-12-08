@@ -2,21 +2,58 @@
 # -*- coding: utf-8 -*-
 """
 穿透回报率计算服务
-计算核心指标并写入 calculated_indicators 表
+基于《核心算法与开发计划分析.md》实现完整算法：
+- 保守净利润计算器 (ConservativeNetProfitCalculator)
+- 有效支付率计算器 (EffectivePayoutRatioCalculator)
+- 现金健康度计算器 (CashHealthCalculator)
+- 健康评分5维度评分
 """
 
+import os
 import psycopg2
 from psycopg2.extras import execute_values
 from datetime import datetime
 from decimal import Decimal
-import sys
+from statistics import median
+import logging
 
+# 配置日志
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
+
+# 数据库配置 - 从环境变量读取
 DB_CONFIG = {
-    'host': 'localhost',
-    'port': 5435,
-    'database': 'stock_screening',
-    'user': 'postgres',
-    'password': 'dev_password_2025'
+    'host': os.environ.get('DB_HOST', 'localhost'),
+    'port': int(os.environ.get('DB_PORT', 5435)),
+    'database': os.environ.get('DB_NAME', 'stock_screening'),
+    'user': os.environ.get('DB_USER', 'postgres'),
+    'password': os.environ.get('DB_PASSWORD', 'dev_password_2025')
+}
+
+# 行业保守系数配置 (可从配置表读取)
+INDUSTRY_CONSERVATIVE_FACTOR = {
+    '公用事业': 0.8,
+    '银行': 0.8,
+    '消费': 0.8,
+    '医药': 0.8,
+    '周期': 0.65,  # 强周期行业更保守
+    '钢铁': 0.6,
+    '煤炭': 0.6,
+    '有色': 0.6,
+    'default': 0.8
+}
+
+# 行业健康度阈值配置
+INDUSTRY_HEALTH_THRESHOLDS = {
+    '公用事业': {'cov_div_min': 1.0, 'buffer_months_min': 12},
+    '银行': {'cov_div_min': 1.0, 'buffer_months_min': 12},
+    '消费': {'cov_div_min': 1.2, 'buffer_months_min': 18},
+    '医药': {'cov_div_min': 1.2, 'buffer_months_min': 18},
+    '周期': {'cov_div_min': 1.5, 'buffer_months_min': 24},
+    'default': {'cov_div_min': 1.0, 'buffer_months_min': 12}
 }
 
 
@@ -24,106 +61,257 @@ def get_db_connection():
     return psycopg2.connect(**DB_CONFIG)
 
 
-def calculate_penetrating_yield(stock_code):
+def get_conservative_factor(industry):
+    """获取行业保守系数"""
+    return INDUSTRY_CONSERVATIVE_FACTOR.get(industry, INDUSTRY_CONSERVATIVE_FACTOR['default'])
+
+
+def get_health_thresholds(industry):
+    """获取行业健康度阈值"""
+    return INDUSTRY_HEALTH_THRESHOLDS.get(industry, INDUSTRY_HEALTH_THRESHOLDS['default'])
+
+
+# ============================================================
+# 1. 保守净利润计算器 (ConservativeNetProfitCalculator)
+# ============================================================
+def calculate_conservative_net_profit(net_profits, industry='default'):
     """
-    计算单只股票的穿透回报率
+    计算保守净利润 N_cons
 
-    穿透回报率 = 所有者盈余 / 市值
-    所有者盈余 = 净利润 + 折旧摊销 - 资本支出
+    算法:
+    - 单期口径: N_1 = N_last × conservative_factor (剔除一次性损益)
+    - 多期口径: N_2 = Median(近5年净利) × conservative_factor
+    - 取低: N_cons = min(N_1, N_2)
 
-    简化版本（MVP）：所有者盈余 ≈ 经营现金流 - 资本支出 = 自由现金流
+    Args:
+        net_profits: list of float, 按时间倒序排列的净利润列表 [最新, 次新, ...]
+        industry: str, 行业分类
+
+    Returns:
+        dict: {
+            'n_cons': float,  # 保守净利润
+            'n_1': float,     # 单期口径
+            'n_2': float,     # 多期口径
+            'method': str,    # 使用的口径 (单期/多期)
+            'factor': float   # 使用的保守系数
+        }
     """
-    conn = get_db_connection()
-    cur = conn.cursor()
-
-    # 获取最新市值
-    cur.execute("""
-        SELECT close_price, total_market_cap, trade_date
-        FROM daily_quotes
-        WHERE stock_code = %s
-        ORDER BY trade_date DESC
-        LIMIT 1
-    """, (stock_code,))
-
-    quote_row = cur.fetchone()
-    if not quote_row:
-        cur.close()
-        conn.close()
+    if not net_profits or len(net_profits) == 0:
         return None
 
-    close_price, market_cap, trade_date = quote_row
+    factor = get_conservative_factor(industry)
 
-    # 如果没有市值数据，通过股价估算（假设10亿股）
-    if not market_cap and close_price:
-        market_cap = float(close_price) * 1000000000  # 临时估算
+    # 过滤None值
+    valid_profits = [p for p in net_profits if p is not None]
+    if not valid_profits:
+        return None
 
-    # 获取近3年财务数据
-    cur.execute("""
-        SELECT report_year, net_profit, operating_cash_flow, free_cash_flow, roe
-        FROM financial_statements
-        WHERE stock_code = %s AND report_type = 'annual'
-        ORDER BY report_year DESC
-        LIMIT 3
-    """, (stock_code,))
+    # 单期口径: 最新一期净利润 × 保守系数
+    n_last = valid_profits[0]
+    n_1 = float(n_last) * factor if n_last else None
 
-    financial_rows = cur.fetchall()
+    # 多期口径: 近5年中位数 × 保守系数
+    n_2 = None
+    if len(valid_profits) >= 3:  # 至少3年数据才计算多期口径
+        profits_for_median = valid_profits[:5]  # 取最近5年
+        median_profit = median(profits_for_median)
+        n_2 = float(median_profit) * factor
 
-    # 获取分红数据
-    cur.execute("""
-        SELECT dividend_year, cash_dividend
-        FROM dividend_records
-        WHERE stock_code = %s
-        ORDER BY dividend_year DESC
-    """, (stock_code,))
+    # 取低
+    if n_1 is not None and n_2 is not None:
+        n_cons = min(n_1, n_2)
+        method = '单期口径' if n_cons == n_1 else '多期口径'
+    elif n_1 is not None:
+        n_cons = n_1
+        method = '单期口径'
+    elif n_2 is not None:
+        n_cons = n_2
+        method = '多期口径'
+    else:
+        return None
 
-    dividend_rows = cur.fetchall()
-
-    cur.close()
-    conn.close()
-
-    # 计算指标
-    result = {
-        'stock_code': stock_code,
-        'calc_date': datetime.now().strftime('%Y-%m-%d'),
-        'close_price': close_price,
-        'total_market_cap': market_cap,
+    return {
+        'n_cons': n_cons,
+        'n_1': n_1,
+        'n_2': n_2,
+        'method': method,
+        'factor': factor
     }
 
-    # === 穿透回报率计算 ===
-    if financial_rows:
-        # 计算3年平均净利润
-        net_profits = [row[1] for row in financial_rows if row[1]]
-        if net_profits:
-            result['net_profit_avg_3y'] = sum(net_profits) / len(net_profits)
 
-        # 计算所有者盈余（使用自由现金流近似）
-        fcfs = [row[3] for row in financial_rows if row[3]]
-        if fcfs:
-            owner_earnings = sum(fcfs) / len(fcfs)
-            result['owner_earnings'] = owner_earnings
+# ============================================================
+# 2. 有效支付率计算器 (EffectivePayoutRatioCalculator)
+# ============================================================
+def calculate_effective_payout_ratio(dividend_records, n_cons, fcf, policy_ratio=None):
+    """
+    计算有效支付率 r_eff
 
-            # 穿透回报率 = 所有者盈余 / 市值
-            if market_cap and market_cap > 0:
-                result['penetrating_yield'] = (owner_earnings / market_cap) * 100
+    算法:
+    - 优先级: 公告下限 > 历史中位×0.8 > 同业参考(30%)
+    - 资金约束: r_eff = min(r_policy, FCF/N_cons)
 
-        # ROE
-        roes = [row[4] for row in financial_rows if row[4]]
-        if roes:
-            result['roe_avg_3y'] = sum(roes) / len(roes)
+    Args:
+        dividend_records: list of dict, 分红记录 [{cash_dividend, payout_ratio}, ...]
+        n_cons: float, 保守净利润
+        fcf: float, 自由现金流
+        policy_ratio: float, 公告的分红政策下限(如有)
 
-    # === 股息率计算 ===
-    if dividend_rows and close_price:
-        recent_dividends = [float(row[1]) for row in dividend_rows[:5] if row[1]]
-        if recent_dividends:
-            avg_dividend = sum(recent_dividends) / len(recent_dividends)
-            result['dividend_yield'] = (avg_dividend / float(close_price)) * 100
-            result['dividend_yield_avg_3y'] = result['dividend_yield']
-            result['consecutive_dividend_years'] = len([r for r in dividend_rows if r[1] and float(r[1]) > 0])
+    Returns:
+        dict: {
+            'r_eff': float,      # 有效支付率
+            'r_policy': float,   # 政策支付率
+            'r_fcf_limit': float,# FCF约束的上限
+            'source': str        # 来源 (公告/历史外推/同业参考)
+        }
+    """
+    if not n_cons or n_cons <= 0:
+        return None
 
-    return result
+    # 1. 确定政策支付率 r_policy
+    r_policy = None
+    source = None
+
+    # 优先级1: 公告下限
+    if policy_ratio is not None and policy_ratio > 0:
+        r_policy = policy_ratio
+        source = '公告'
+    else:
+        # 优先级2: 历史中位数 × 0.8
+        if dividend_records and len(dividend_records) >= 2:
+            payout_ratios = [r.get('payout_ratio') for r in dividend_records
+                           if r.get('payout_ratio') and r.get('payout_ratio') > 0]
+            if payout_ratios:
+                historical_median = median(payout_ratios)
+                r_policy = historical_median * 0.8
+                source = '历史外推'
+
+        # 优先级3: 同业参考 (默认30%)
+        if r_policy is None:
+            r_policy = 0.30
+            source = '同业参考'
+
+    # 2. 计算FCF约束的上限
+    r_fcf_limit = None
+    if fcf and fcf > 0 and n_cons > 0:
+        r_fcf_limit = fcf / n_cons
+
+    # 3. 资金约束: r_eff = min(r_policy, FCF/N_cons)
+    if r_fcf_limit is not None:
+        r_eff = min(r_policy, r_fcf_limit)
+    else:
+        r_eff = r_policy
+
+    # 上限为100%
+    r_eff = min(r_eff, 1.0)
+
+    return {
+        'r_eff': r_eff,
+        'r_policy': r_policy,
+        'r_fcf_limit': r_fcf_limit,
+        'source': source
+    }
 
 
-def calculate_health_score(indicators):
+# ============================================================
+# 3. 现金健康度计算器 (CashHealthCalculator)
+# ============================================================
+def calculate_cash_health(cfo, capex, interest_expense, cash_and_equivalents,
+                         interest_bearing_debt, expected_dividend, industry='default'):
+    """
+    计算现金健康度
+
+    算法 (来自原始龟龟投资法):
+    - RCF = CFO - CapEx - 财务费用
+    - 现金储备 = 总现金 - 有息负债
+    - 覆盖率: Cov_div = RCF / 预期分红现金
+    - 缓冲: Buffer_months = 现金储备 / (分红现金/12)
+    - 健康度: 稳健/健康/警示/不健康
+
+    Args:
+        cfo: float, 经营活动现金流
+        capex: float, 资本支出 (正数)
+        interest_expense: float, 财务费用 (正数为支出，负数为收入)
+        cash_and_equivalents: float, 货币资金
+        interest_bearing_debt: float, 有息负债 (短期借款+长期借款+应付债券+一年内到期长债)
+        expected_dividend: float, 预期分红金额
+        industry: str, 行业分类
+
+    Returns:
+        dict: {
+            'rcf': float,           # 剩余现金流 (真实可支配现金流)
+            'cash_reserve': float,  # 现金储备 (总现金 - 有息负债)
+            'cov_div': float,       # 覆盖率
+            'buffer_months': float, # 缓冲月数
+            'health_flag': str      # 健康度标志
+        }
+    """
+    thresholds = get_health_thresholds(industry)
+    cov_div_min = thresholds['cov_div_min']
+    buffer_months_min = thresholds['buffer_months_min']
+
+    # 计算 RCF (真实可支配现金流) = CFO - CapEx - 财务费用
+    rcf = None
+    if cfo is not None:
+        rcf = float(cfo)
+        if capex:
+            rcf -= abs(float(capex))
+        # 财务费用：正数为支出，负数为利息收入
+        if interest_expense:
+            rcf -= float(interest_expense)  # 不取绝对值，因为负数表示利息收入
+
+    # 计算现金储备 = 总现金 - 有息负债
+    cash_reserve = None
+    if cash_and_equivalents is not None:
+        cash_reserve = float(cash_and_equivalents)
+        if interest_bearing_debt:
+            cash_reserve -= float(interest_bearing_debt)
+
+    # 计算覆盖率 Cov_div = RCF / 预期分红
+    cov_div = None
+    if rcf is not None and expected_dividend and expected_dividend > 0:
+        cov_div = rcf / expected_dividend
+
+    # 计算缓冲月数 Buffer_months = 现金储备 / (月分红)
+    buffer_months = None
+    if cash_reserve is not None and expected_dividend and expected_dividend > 0:
+        monthly_dividend = expected_dividend / 12
+        buffer_months = cash_reserve / monthly_dividend if monthly_dividend > 0 else None
+
+    # 判断健康度
+    health_flag = '不健康'
+    if cov_div is not None and buffer_months is not None:
+        if cov_div >= cov_div_min * 1.2 and buffer_months >= buffer_months_min * 1.5:
+            health_flag = '稳健'
+        elif cov_div >= cov_div_min and buffer_months >= buffer_months_min:
+            health_flag = '健康'
+        elif cov_div >= cov_div_min * 0.8 or buffer_months >= buffer_months_min * 0.8:
+            health_flag = '警示'
+    elif cov_div is not None:
+        # 只有覆盖率数据
+        if cov_div >= cov_div_min * 1.2:
+            health_flag = '稳健'
+        elif cov_div >= cov_div_min:
+            health_flag = '健康'
+        elif cov_div >= cov_div_min * 0.8:
+            health_flag = '警示'
+    elif cash_reserve is not None:
+        # 只有现金储备数据
+        if cash_reserve > 0:
+            health_flag = '警示'  # 有现金但无覆盖率数据
+
+    return {
+        'rcf': rcf,
+        'cash_reserve': cash_reserve,
+        'cov_div': cov_div,
+        'buffer_months': buffer_months,
+        'health_flag': health_flag
+    }
+
+
+# ============================================================
+# 4. 健康评分5维度计算
+# ============================================================
+def calculate_health_score(indicators, financials):
     """
     计算财务健康5维度评分 (0-100)
 
@@ -134,49 +322,189 @@ def calculate_health_score(indicators):
     5. 现金流能力: 自由现金流收益率
     """
     scores = {
-        'profitability': 50,  # 默认中等
+        'profitability': 50,
         'solvency': 50,
         'growth': 50,
         'operation': 50,
         'cashflow': 50,
     }
 
-    # 1. 盈利能力评分
+    # ===== 1. 盈利能力评分 =====
     roe = indicators.get('roe_avg_3y')
+    profit_quality = indicators.get('profit_quality')  # CFO/净利润
+
+    roe_score = 50
     if roe:
         if roe >= 20:
-            scores['profitability'] = 100
+            roe_score = 100
         elif roe >= 15:
-            scores['profitability'] = 80
+            roe_score = 80
         elif roe >= 10:
-            scores['profitability'] = 60
+            roe_score = 60
         elif roe >= 5:
-            scores['profitability'] = 40
+            roe_score = 40
         else:
-            scores['profitability'] = 20
+            roe_score = 20
 
-    # 2. 偿债能力评分 (暂时使用默认值，需要资产负债率数据)
-    # TODO: 添加资产负债率数据后完善
+    quality_score = 50
+    if profit_quality:
+        if profit_quality >= 1.0:
+            quality_score = 100
+        elif profit_quality >= 0.8:
+            quality_score = 80
+        elif profit_quality >= 0.6:
+            quality_score = 60
+        elif profit_quality >= 0.4:
+            quality_score = 40
+        else:
+            quality_score = 20
 
-    # 3. 成长能力评分 (暂时使用默认值)
-    # TODO: 需要多年数据计算增长率
+    scores['profitability'] = int(roe_score * 0.6 + quality_score * 0.4)
 
-    # 4. 运营能力评分 (暂时使用默认值)
-    # TODO: 需要周转率数据
+    # ===== 2. 偿债能力评分 =====
+    debt_ratio = None
+    current_ratio = None
 
-    # 5. 现金流能力评分
+    if financials and len(financials) > 0:
+        latest = financials[0]
+        debt_ratio = latest.get('asset_liability_ratio')
+        current_ratio = latest.get('current_ratio')
+
+    debt_score = 50
+    if debt_ratio is not None:
+        debt_ratio_pct = float(debt_ratio) * 100 if debt_ratio < 1 else float(debt_ratio)
+        if debt_ratio_pct <= 30:
+            debt_score = 100
+        elif debt_ratio_pct <= 40:
+            debt_score = 80
+        elif debt_ratio_pct <= 50:
+            debt_score = 60
+        elif debt_ratio_pct <= 60:
+            debt_score = 40
+        else:
+            debt_score = 20
+
+    liquidity_score = 50
+    if current_ratio is not None:
+        cr = float(current_ratio)
+        if cr >= 2.0:
+            liquidity_score = 100
+        elif cr >= 1.5:
+            liquidity_score = 80
+        elif cr >= 1.0:
+            liquidity_score = 60
+        elif cr >= 0.8:
+            liquidity_score = 40
+        else:
+            liquidity_score = 20
+
+    scores['solvency'] = int(debt_score * 0.6 + liquidity_score * 0.4)
+
+    # ===== 3. 成长能力评分 =====
+    revenue_growth = indicators.get('revenue_growth_3y')
+    profit_growth = indicators.get('profit_growth_3y')
+
+    # 如果没有预计算的增长率，从财务数据计算
+    if revenue_growth is None and financials and len(financials) >= 3:
+        revenues = [float(f.get('revenue')) for f in financials[:3] if f.get('revenue')]
+        if len(revenues) >= 2 and revenues[-1] and revenues[-1] > 0:
+            revenue_growth = (revenues[0] / revenues[-1]) ** (1 / (len(revenues) - 1)) - 1
+
+    if profit_growth is None and financials and len(financials) >= 3:
+        profits = [float(f.get('net_profit')) for f in financials[:3] if f.get('net_profit')]
+        if len(profits) >= 2 and profits[-1] and profits[-1] > 0 and profits[0] and profits[0] > 0:
+            profit_growth = (profits[0] / profits[-1]) ** (1 / (len(profits) - 1)) - 1
+
+    rev_growth_score = 50
+    if revenue_growth is not None:
+        rg = float(revenue_growth) * 100  # 转为百分比
+        if rg >= 20:
+            rev_growth_score = 100
+        elif rg >= 10:
+            rev_growth_score = 80
+        elif rg >= 5:
+            rev_growth_score = 60
+        elif rg >= 0:
+            rev_growth_score = 40
+        else:
+            rev_growth_score = 20
+
+    profit_growth_score = 50
+    if profit_growth is not None:
+        pg = float(profit_growth) * 100
+        if pg >= 20:
+            profit_growth_score = 100
+        elif pg >= 10:
+            profit_growth_score = 80
+        elif pg >= 5:
+            profit_growth_score = 60
+        elif pg >= 0:
+            profit_growth_score = 40
+        else:
+            profit_growth_score = 20
+
+    scores['growth'] = int(rev_growth_score * 0.4 + profit_growth_score * 0.6)
+
+    # ===== 4. 运营能力评分 =====
+    asset_turnover = indicators.get('asset_turnover')
+
+    # 从财务数据估算资产周转率
+    if asset_turnover is None and financials and len(financials) > 0:
+        latest = financials[0]
+        revenue = latest.get('revenue')
+        total_assets = latest.get('total_assets')
+        if revenue and total_assets and total_assets > 0:
+            asset_turnover = float(revenue) / float(total_assets)
+
+    turnover_score = 50
+    if asset_turnover is not None:
+        at = float(asset_turnover)
+        if at >= 1.0:
+            turnover_score = 100
+        elif at >= 0.7:
+            turnover_score = 80
+        elif at >= 0.5:
+            turnover_score = 60
+        elif at >= 0.3:
+            turnover_score = 40
+        else:
+            turnover_score = 30
+
+    scores['operation'] = turnover_score
+
+    # ===== 5. 现金流能力评分 =====
     py = indicators.get('penetrating_yield')
+    fcf_yield = indicators.get('fcf_yield')
+
+    py_score = 50
     if py:
-        if py >= 10:
-            scores['cashflow'] = 100
-        elif py >= 7:
-            scores['cashflow'] = 80
-        elif py >= 5:
-            scores['cashflow'] = 60
-        elif py >= 3:
-            scores['cashflow'] = 40
+        py_pct = float(py)
+        if py_pct >= 10:
+            py_score = 100
+        elif py_pct >= 7:
+            py_score = 80
+        elif py_pct >= 5:
+            py_score = 60
+        elif py_pct >= 3:
+            py_score = 40
         else:
-            scores['cashflow'] = 20
+            py_score = 20
+
+    fcf_score = 50
+    if fcf_yield is not None:
+        fy = float(fcf_yield) * 100
+        if fy >= 8:
+            fcf_score = 100
+        elif fy >= 5:
+            fcf_score = 80
+        elif fy >= 3:
+            fcf_score = 60
+        elif fy >= 0:
+            fcf_score = 40
+        else:
+            fcf_score = 20
+
+    scores['cashflow'] = int(py_score * 0.6 + fcf_score * 0.4)
 
     # 计算综合得分
     total = sum(scores.values()) / len(scores)
@@ -191,10 +519,8 @@ def calculate_health_score(indicators):
     }
 
 
-def generate_health_flags(indicators):
-    """
-    生成健康标志数组
-    """
+def generate_health_flags(indicators, cash_health):
+    """生成健康标志数组"""
     flags = []
 
     roe = indicators.get('roe_avg_3y')
@@ -202,8 +528,20 @@ def generate_health_flags(indicators):
         flags.append('high_roe')
 
     consecutive_years = indicators.get('consecutive_dividend_years', 0)
-    if consecutive_years >= 5:
+    if consecutive_years and consecutive_years >= 5:
         flags.append('stable_dividend')
+
+    debt_ratio = indicators.get('debt_ratio')
+    if debt_ratio is not None and debt_ratio < 0.5:
+        flags.append('low_debt')
+
+    fcf_yield = indicators.get('fcf_yield')
+    if fcf_yield is not None and fcf_yield > 0:
+        flags.append('positive_fcf')
+
+    profit_quality = indicators.get('profit_quality')
+    if profit_quality and profit_quality >= 0.8:
+        flags.append('profit_quality')
 
     py = indicators.get('penetrating_yield')
     if py and py >= 5:
@@ -213,17 +551,232 @@ def generate_health_flags(indicators):
     if dividend_yield and dividend_yield >= 3:
         flags.append('high_dividend_yield')
 
+    if cash_health and cash_health.get('health_flag') in ['稳健', '健康']:
+        flags.append('cash_healthy')
+
     return flags
 
 
-def save_indicators(indicators, health_scores, health_flags):
+# ============================================================
+# 主计算流程
+# ============================================================
+def calculate_penetrating_yield(stock_code):
     """
-    保存计算结果到数据库
+    计算单只股票的穿透回报率及所有指标
+
+    完整算法流程:
+    1. 获取财务数据和分红数据
+    2. 计算保守净利润 N_cons
+    3. 计算有效支付率 r_eff
+    4. 计算现金健康度
+    5. 计算穿透回报率 y_pen = (N_cons × r_eff) / 市值
     """
     conn = get_db_connection()
     cur = conn.cursor()
 
-    # 合并所有数据
+    # 获取股票基础信息
+    cur.execute("""
+        SELECT stock_code, stock_name, industry_l1
+        FROM stocks WHERE stock_code = %s
+    """, (stock_code,))
+    stock_info = cur.fetchone()
+    industry = stock_info[2] if stock_info and stock_info[2] else 'default'
+
+    # 获取最新市值
+    cur.execute("""
+        SELECT close_price, total_market_cap, trade_date
+        FROM daily_quotes
+        WHERE stock_code = %s
+        ORDER BY trade_date DESC
+        LIMIT 1
+    """, (stock_code,))
+    quote_row = cur.fetchone()
+    if not quote_row:
+        cur.close()
+        conn.close()
+        return None
+
+    close_price, market_cap, trade_date = quote_row
+
+    # 转换为 float
+    close_price = float(close_price) if close_price else None
+    market_cap = float(market_cap) if market_cap else None
+
+    # 估算市值 (如果没有市值数据)
+    if not market_cap and close_price:
+        market_cap = close_price * 1000000000
+
+    # 获取近5年财务数据
+    cur.execute("""
+        SELECT report_year, net_profit, net_profit_deducted, operating_cash_flow,
+               free_cash_flow, roe, revenue, total_assets, total_liabilities,
+               asset_liability_ratio, current_ratio,
+               cash_and_equivalents, short_term_debt, long_term_debt,
+               bonds_payable, current_portion_of_long_term_debt, interest_expense
+        FROM financial_statements
+        WHERE stock_code = %s AND report_type = 'annual'
+        ORDER BY report_year DESC
+        LIMIT 5
+    """, (stock_code,))
+    financial_rows = cur.fetchall()
+
+    # 转换为字典列表
+    financials = []
+    for row in financial_rows:
+        financials.append({
+            'report_year': row[0],
+            'net_profit': row[1],
+            'net_profit_deducted': row[2],
+            'operating_cash_flow': row[3],
+            'free_cash_flow': row[4],
+            'roe': row[5],
+            'revenue': row[6],
+            'total_assets': row[7],
+            'total_liabilities': row[8],
+            'asset_liability_ratio': row[9],
+            'current_ratio': row[10],
+            'cash_and_equivalents': row[11],
+            'short_term_debt': row[12],
+            'long_term_debt': row[13],
+            'bonds_payable': row[14],
+            'current_portion_of_long_term_debt': row[15],
+            'interest_expense': row[16]
+        })
+
+    # 获取分红数据
+    cur.execute("""
+        SELECT dividend_year, cash_dividend, dividend_ratio
+        FROM dividend_records
+        WHERE stock_code = %s
+        ORDER BY dividend_year DESC
+    """, (stock_code,))
+    dividend_rows = cur.fetchall()
+    dividend_records = [{'year': r[0], 'cash_dividend': r[1], 'payout_ratio': r[2]} for r in dividend_rows]
+
+    cur.close()
+    conn.close()
+
+    # ===== 开始计算 =====
+    result = {
+        'stock_code': stock_code,
+        'calc_date': datetime.now().strftime('%Y-%m-%d'),
+        'close_price': close_price,
+        'total_market_cap': market_cap,
+    }
+
+    if not financials:
+        return result, [], None
+
+    # 1. 计算保守净利润
+    # 转换 Decimal 为 float 以避免类型问题
+    net_profits = [float(f['net_profit']) for f in financials if f.get('net_profit')]
+    n_cons_result = calculate_conservative_net_profit(net_profits, industry)
+
+    if n_cons_result:
+        result['n_cons'] = n_cons_result['n_cons']
+        result['n_cons_method'] = n_cons_result['method']
+
+    # 2. 计算有效支付率
+    fcf = float(financials[0].get('free_cash_flow')) if financials and financials[0].get('free_cash_flow') else None
+    n_cons = n_cons_result['n_cons'] if n_cons_result else None
+
+    r_eff_result = calculate_effective_payout_ratio(dividend_records, n_cons, fcf)
+
+    if r_eff_result:
+        result['r_eff'] = r_eff_result['r_eff']
+        result['r_eff_source'] = r_eff_result['source']
+        result['payout_ratio'] = r_eff_result['r_eff']
+
+    # 3. 计算预期分红和现金健康度
+    expected_dividend = None
+    if n_cons and r_eff_result:
+        expected_dividend = n_cons * r_eff_result['r_eff']
+
+    cfo = float(financials[0].get('operating_cash_flow')) if financials and financials[0].get('operating_cash_flow') else None
+    capex = None  # 需要从投资现金流中估算
+    if financials and financials[0].get('free_cash_flow') and cfo:
+        capex = float(cfo) - float(financials[0].get('free_cash_flow'))
+
+    # 获取现金和有息负债数据
+    cash_and_equivalents = None
+    interest_bearing_debt = None
+    interest_expense = None
+    if financials:
+        f = financials[0]
+        cash_and_equivalents = float(f.get('cash_and_equivalents')) if f.get('cash_and_equivalents') else None
+        interest_expense = float(f.get('interest_expense')) if f.get('interest_expense') else None
+        # 有息负债 = 短期借款 + 长期借款 + 应付债券 + 一年内到期长债
+        debt_components = [
+            float(f.get('short_term_debt')) if f.get('short_term_debt') else 0,
+            float(f.get('long_term_debt')) if f.get('long_term_debt') else 0,
+            float(f.get('bonds_payable')) if f.get('bonds_payable') else 0,
+            float(f.get('current_portion_of_long_term_debt')) if f.get('current_portion_of_long_term_debt') else 0,
+        ]
+        interest_bearing_debt = sum(debt_components)
+
+    cash_health = calculate_cash_health(
+        cfo=cfo,
+        capex=capex,
+        interest_expense=interest_expense,
+        cash_and_equivalents=cash_and_equivalents,
+        interest_bearing_debt=interest_bearing_debt,
+        expected_dividend=expected_dividend,
+        industry=industry
+    )
+
+    if cash_health:
+        result['rcf'] = cash_health['rcf']
+        result['cash_reserve'] = cash_health['cash_reserve']
+        result['cov_div'] = cash_health['cov_div']
+        result['buffer_months'] = cash_health['buffer_months']
+        result['cash_health_flag'] = cash_health['health_flag']
+
+    # 4. 计算穿透回报率
+    # 分红收益率 y_div = (N_cons × r_eff) / M
+    if n_cons and r_eff_result and market_cap and float(market_cap) > 0:
+        dividend_income = float(n_cons) * float(r_eff_result['r_eff'])
+        result['dividend_yield'] = (dividend_income / float(market_cap)) * 100
+
+        # 穿透回报率 (MVP阶段不计入回购)
+        result['penetrating_yield'] = result['dividend_yield']
+        result['buyback_yield'] = 0
+
+    # 5. 计算其他指标
+    # 3年平均净利润
+    if net_profits:
+        result['net_profit_avg_3y'] = sum(net_profits[:3]) / min(len(net_profits), 3)
+
+    # 平均ROE
+    roes = [float(f['roe']) for f in financials if f.get('roe')]
+    if roes:
+        result['roe_avg_3y'] = sum(roes[:3]) / min(len(roes), 3)
+
+    # 利润质量 (CFO/净利润)
+    if financials and financials[0].get('operating_cash_flow') and financials[0].get('net_profit'):
+        np = financials[0]['net_profit']
+        if np and np > 0:
+            result['profit_quality'] = float(financials[0]['operating_cash_flow']) / float(np)
+
+    # FCF收益率
+    if fcf and market_cap and market_cap > 0:
+        result['fcf_yield'] = (float(fcf) / market_cap) * 100
+
+    # 资产负债率
+    if financials and financials[0].get('asset_liability_ratio'):
+        result['debt_ratio'] = float(financials[0]['asset_liability_ratio'])
+
+    # 连续分红年数
+    dividend_years = [r['year'] for r in dividend_records if r.get('cash_dividend') and float(r['cash_dividend']) > 0]
+    result['consecutive_dividend_years'] = len(dividend_years)
+
+    return result, financials, cash_health
+
+
+def save_indicators(indicators, health_scores, health_flags):
+    """保存计算结果到数据库"""
+    conn = get_db_connection()
+    cur = conn.cursor()
+
     data = {**indicators, **health_scores, 'health_flags': health_flags}
 
     insert_sql = """
@@ -232,33 +785,57 @@ def save_indicators(indicators, health_scores, health_flags):
             penetrating_yield, owner_earnings,
             net_profit_avg_3y,
             dividend_yield, dividend_yield_avg_3y, consecutive_dividend_years,
-            roe_avg_3y,
+            payout_ratio, payout_ratio_avg_3y,
+            roe_avg_3y, profit_quality, debt_ratio, fcf_yield,
             health_score_profitability, health_score_solvency, health_score_growth,
             health_score_operation, health_score_cashflow, health_score_total,
-            health_flags
+            health_flags,
+            rcf, cash_reserve, cov_div, buffer_months, cash_health_flag
         ) VALUES (
             %(stock_code)s, %(calc_date)s,
             %(penetrating_yield)s, %(owner_earnings)s,
             %(net_profit_avg_3y)s,
             %(dividend_yield)s, %(dividend_yield_avg_3y)s, %(consecutive_dividend_years)s,
-            %(roe_avg_3y)s,
+            %(payout_ratio)s, %(payout_ratio_avg_3y)s,
+            %(roe_avg_3y)s, %(profit_quality)s, %(debt_ratio)s, %(fcf_yield)s,
             %(health_score_profitability)s, %(health_score_solvency)s, %(health_score_growth)s,
             %(health_score_operation)s, %(health_score_cashflow)s, %(health_score_total)s,
-            %(health_flags)s
+            %(health_flags)s,
+            %(rcf)s, %(cash_reserve)s, %(cov_div)s, %(buffer_months)s, %(cash_health_flag)s
         )
         ON CONFLICT (stock_code, calc_date) DO UPDATE SET
             penetrating_yield = EXCLUDED.penetrating_yield,
             owner_earnings = EXCLUDED.owner_earnings,
             dividend_yield = EXCLUDED.dividend_yield,
+            payout_ratio = EXCLUDED.payout_ratio,
+            roe_avg_3y = EXCLUDED.roe_avg_3y,
+            profit_quality = EXCLUDED.profit_quality,
+            debt_ratio = EXCLUDED.debt_ratio,
+            fcf_yield = EXCLUDED.fcf_yield,
+            health_score_profitability = EXCLUDED.health_score_profitability,
+            health_score_solvency = EXCLUDED.health_score_solvency,
+            health_score_growth = EXCLUDED.health_score_growth,
+            health_score_operation = EXCLUDED.health_score_operation,
+            health_score_cashflow = EXCLUDED.health_score_cashflow,
             health_score_total = EXCLUDED.health_score_total,
             health_flags = EXCLUDED.health_flags,
+            rcf = EXCLUDED.rcf,
+            cash_reserve = EXCLUDED.cash_reserve,
+            cov_div = EXCLUDED.cov_div,
+            buffer_months = EXCLUDED.buffer_months,
+            cash_health_flag = EXCLUDED.cash_health_flag,
             updated_at = CURRENT_TIMESTAMP
     """
 
     # 填充缺失值为None
-    for key in ['penetrating_yield', 'owner_earnings', 'net_profit_avg_3y',
-                'dividend_yield', 'dividend_yield_avg_3y', 'consecutive_dividend_years',
-                'roe_avg_3y']:
+    default_fields = [
+        'penetrating_yield', 'owner_earnings', 'net_profit_avg_3y',
+        'dividend_yield', 'dividend_yield_avg_3y', 'consecutive_dividend_years',
+        'payout_ratio', 'payout_ratio_avg_3y',
+        'roe_avg_3y', 'profit_quality', 'debt_ratio', 'fcf_yield',
+        'rcf', 'cash_reserve', 'cov_div', 'buffer_months', 'cash_health_flag'
+    ]
+    for key in default_fields:
         if key not in data:
             data[key] = None
 
@@ -269,42 +846,44 @@ def save_indicators(indicators, health_scores, health_flags):
 
 
 def calculate_all_stocks():
-    """
-    计算所有股票的指标
-    """
-    print("=" * 60)
-    print("穿透回报率计算服务")
-    print("=" * 60)
-    print(f"开始时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    """计算所有股票的指标"""
+    logger.info("=" * 60)
+    logger.info("穿透回报率计算服务 (完整算法版)")
+    logger.info("=" * 60)
+    logger.info(f"开始时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
 
     conn = get_db_connection()
     cur = conn.cursor()
 
-    # 获取所有活跃股票
     cur.execute("SELECT stock_code, stock_name FROM stocks WHERE status = 'active'")
     stocks = cur.fetchall()
     cur.close()
     conn.close()
 
-    print(f"待计算股票: {len(stocks)} 只\n")
+    logger.info(f"待计算股票: {len(stocks)} 只\n")
 
     success_count = 0
     for code, name in stocks:
-        print(f"  计算 {code} {name}...", end=' ')
+        logger.info(f"  计算 {code} {name}...")
 
         try:
-            # 计算穿透回报率
-            indicators = calculate_penetrating_yield(code)
+            calc_result = calculate_penetrating_yield(code)
+
+            if calc_result is None:
+                logger.warning(f"  {code} 数据不足，跳过")
+                continue
+
+            indicators, financials, cash_health = calc_result
 
             if not indicators:
-                print("❌ 数据不足")
+                logger.warning(f"  {code} 数据不足，跳过")
                 continue
 
             # 计算健康评分
-            health_scores = calculate_health_score(indicators)
+            health_scores = calculate_health_score(indicators, financials)
 
             # 生成健康标志
-            health_flags = generate_health_flags(indicators)
+            health_flags = generate_health_flags(indicators, cash_health)
 
             # 保存结果
             save_indicators(indicators, health_scores, health_flags)
@@ -316,32 +895,30 @@ def calculate_all_stocks():
             py_str = f"{py:.2f}%" if isinstance(py, (int, float)) else py
             dy_str = f"{dy:.2f}%" if isinstance(dy, (int, float)) else dy
 
-            print(f"✅ 穿透率:{py_str} 股息率:{dy_str} 健康分:{hs}")
+            logger.info(f"    ✅ 穿透率:{py_str} 股息率:{dy_str} 健康分:{hs}")
             success_count += 1
 
         except Exception as e:
-            print(f"❌ 错误: {e}")
+            logger.error(f"    ❌ 错误: {e}")
 
-    print("\n" + "=" * 60)
-    print(f"计算完成! 成功: {success_count}/{len(stocks)}")
-    print(f"结束时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    print("=" * 60)
+    logger.info("\n" + "=" * 60)
+    logger.info(f"计算完成! 成功: {success_count}/{len(stocks)}")
+    logger.info(f"结束时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    logger.info("=" * 60)
 
 
 def refresh_materialized_view():
-    """
-    刷新物化视图
-    """
-    print("\n刷新物化视图...")
+    """刷新物化视图"""
+    logger.info("\n刷新物化视图...")
     conn = get_db_connection()
     cur = conn.cursor()
 
     try:
         cur.execute("REFRESH MATERIALIZED VIEW latest_indicators_view")
         conn.commit()
-        print("✅ 物化视图刷新成功")
+        logger.info("✅ 物化视图刷新成功")
     except Exception as e:
-        print(f"❌ 物化视图刷新失败: {e}")
+        logger.error(f"❌ 物化视图刷新失败: {e}")
 
     cur.close()
     conn.close()

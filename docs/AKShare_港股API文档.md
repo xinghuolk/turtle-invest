@@ -249,6 +249,134 @@ print(f"派息比率: {df['派息比率(%)'].values[0]}%")
 
 ---
 
+### 接口: `stock_financial_hk_report_em(stock, symbol)`
+
+**功能描述**: 获取港股公司完整财务报表数据（利润表、资产负债表、现金流量表），支持多年历史数据
+
+**数据来源**: 东方财富
+
+**输入参数**:
+
+| 参数名 | 类型 | 必填 | 描述 | 可选值 |
+|--------|------|------|------|--------|
+| stock | str | 是 | 股票代码（5位数字） | "00700" |
+| symbol | str | 是 | 报表类型 | "利润表"/"资产负债表"/"现金流量表" |
+
+**输出参数**（长表格式，每行一个指标项）:
+
+| 字段名 | 类型 | 描述 |
+|--------|------|------|
+| SECUCODE | object | 证券代码 |
+| SECURITY_CODE | object | 股票代码 |
+| SECURITY_NAME_ABBR | object | 股票简称 |
+| REPORT_DATE | object | 报告期 (YYYY-MM-DD) |
+| FISCAL_YEAR | object | 财政年度 |
+| STD_ITEM_CODE | object | 指标代码 |
+| STD_ITEM_NAME | object | 指标名称 |
+| AMOUNT | float64 | 金额（元） |
+
+**资产负债表关键指标 (STD_ITEM_NAME)**:
+
+| 指标名称 | 用途 |
+|---------|------|
+| 现金及等价物 | 现金储备计算 |
+| 短期存款 | 现金储备计算 |
+| 受限制存款及现金 | 受限现金 |
+| 短期贷款 | 有息负债计算 |
+| 长期贷款 | 有息负债计算 |
+| 融资租赁负债(流动) | 有息负债计算 |
+| 融资租赁负债(非流动) | 有息负债计算 |
+| 总资产 | 资产总额 |
+| 总负债 | 负债总额 |
+| 净资产 | 股东权益 |
+
+**现金流量表关键指标 (STD_ITEM_NAME)**:
+
+| 指标名称 | 用途 |
+|---------|------|
+| 经营业务现金净额 | CFO (经营现金流) |
+| 购建固定资产 | CapEx (资本支出) |
+| 购建无形资产及其他资产 | CapEx补充 |
+| 利息支出 | 财务费用 |
+| 已付利息(融资) | 利息支出 |
+| 已付股息(融资) | 分红支出 |
+| 投资业务现金净额 | 投资现金流 |
+| 融资业务现金净额 | 融资现金流 |
+
+**利润表关键指标 (STD_ITEM_NAME)**:
+
+| 指标名称 | 用途 |
+|---------|------|
+| 营业总收入 | 营业收入 |
+| 归属股东溢利 | 归母净利润 |
+| 利息收入 | 利息收入 |
+| 利息支出 | 利息支出 |
+
+**使用示例**:
+
+```python
+import akshare as ak
+import pandas as pd
+
+# 1. 获取资产负债表
+balance_df = ak.stock_financial_hk_report_em(stock="00700", symbol="资产负债表")
+print(f"资产负债表记录数: {len(balance_df)}")
+
+# 2. 提取特定指标（长表转宽表）
+def extract_item(df, item_name, latest_only=True):
+    """提取指定指标的数据"""
+    item_df = df[df['STD_ITEM_NAME'] == item_name][['REPORT_DATE', 'AMOUNT']].copy()
+    item_df = item_df.sort_values('REPORT_DATE', ascending=False)
+    if latest_only:
+        return item_df.iloc[0]['AMOUNT'] if len(item_df) > 0 else None
+    return item_df
+
+# 获取最新现金数据
+cash = extract_item(balance_df, '现金及等价物')
+short_deposit = extract_item(balance_df, '短期存款')
+short_loan = extract_item(balance_df, '短期贷款')
+long_loan = extract_item(balance_df, '长期贷款')
+
+print(f"现金及等价物: {cash/1e8:.2f}亿")
+print(f"短期存款: {short_deposit/1e8:.2f}亿")
+print(f"短期贷款: {short_loan/1e8:.2f}亿")
+print(f"长期贷款: {long_loan/1e8:.2f}亿")
+
+# 3. 计算现金储备和有息负债
+total_cash = (cash or 0) + (short_deposit or 0)
+interest_bearing_debt = (short_loan or 0) + (long_loan or 0)
+cash_reserve = total_cash - interest_bearing_debt
+print(f"\n总现金: {total_cash/1e8:.2f}亿")
+print(f"有息负债: {interest_bearing_debt/1e8:.2f}亿")
+print(f"现金储备: {cash_reserve/1e8:.2f}亿")
+
+# 4. 获取现金流量表计算RCF
+cf_df = ak.stock_financial_hk_report_em(stock="00700", symbol="现金流量表")
+cfo = extract_item(cf_df, '经营业务现金净额')
+capex = extract_item(cf_df, '购建固定资产')
+interest_paid = extract_item(cf_df, '已付利息(融资)')
+
+rcf = (cfo or 0) - abs(capex or 0) - abs(interest_paid or 0)
+print(f"\nCFO: {cfo/1e8:.2f}亿")
+print(f"CapEx: {capex/1e8:.2f}亿")
+print(f"RCF (真实可支配现金流): {rcf/1e8:.2f}亿")
+```
+
+**测试结果**:
+- ✅ 腾讯控股: 资产负债表1069条记录，24期历史数据
+- ✅ 现金及等价物: 1325亿 (2024)
+- ✅ 短期贷款: 529亿, 长期贷款: 1465亿 (2024)
+- ✅ 经营现金流: 2585亿 (2024)
+
+**注意事项**:
+- 数据为长表格式，每行一个指标项，需要按STD_ITEM_NAME筛选
+- 金额单位为"元"，需除以1e8转换为"亿元"
+- 包含约24期历史数据（5年+）
+- 该接口弥补了`stock_hk_financial_indicator_em`只能获取最新一期摘要数据的不足
+- 推荐用于健康度计算所需的现金、负债、现金流等详细数据
+
+---
+
 ## 5. 分红派息
 
 ### 接口: `stock_hk_dividend_payout_em(symbol)`

@@ -217,15 +217,18 @@ def import_financial_statements(code, name):
         financial_data = []
         for i in range(min(len(income_df), 10)):  # 最近10期
             try:
-                report_date = income_df.iloc[i]['报告日期']
-                if not str(report_date).endswith('12-31'):
+                report_date = income_df.iloc[i]['报告日']
+                # 格式是 20241231 或 2024-12-31
+                report_date_str = str(report_date).replace('-', '')
+                if not report_date_str.endswith('1231'):
                     continue
 
-                report_year = int(str(report_date)[:4])
+                report_year = int(report_date_str[:4])
 
                 # 从利润表提取
                 revenue = income_df.iloc[i].get('营业收入', None)
                 net_profit = income_df.iloc[i].get('净利润', None)
+                interest_expense = income_df.iloc[i].get('财务费用', None)
 
                 # 从现金流量表提取
                 operating_cf = None
@@ -238,10 +241,22 @@ def import_financial_statements(code, name):
                 total_assets = None
                 total_liabilities = None
                 total_equity = None
+                cash_and_equivalents = None
+                short_term_debt = None
+                long_term_debt = None
+                bonds_payable = None
+                current_portion_of_long_term_debt = None
                 if i < len(balance_df):
                     total_assets = balance_df.iloc[i].get('资产总计', None)
                     total_liabilities = balance_df.iloc[i].get('负债合计', None)
                     total_equity = balance_df.iloc[i].get('所有者权益合计', None)
+                    # 现金及等价物
+                    cash_and_equivalents = balance_df.iloc[i].get('货币资金', None)
+                    # 有息负债
+                    short_term_debt = balance_df.iloc[i].get('短期借款', None)
+                    long_term_debt = balance_df.iloc[i].get('长期借款', None)
+                    bonds_payable = balance_df.iloc[i].get('应付债券', None)
+                    current_portion_of_long_term_debt = balance_df.iloc[i].get('一年内到期的非流动负债', None)
 
                 # 转换为数值，处理None
                 def to_decimal(val):
@@ -264,7 +279,13 @@ def import_financial_statements(code, name):
                     to_decimal(operating_cf),
                     None,  # investing_cash_flow
                     None,  # financing_cash_flow
-                    to_decimal(operating_cf) - to_decimal(capex) if operating_cf and capex else None  # free_cash_flow
+                    to_decimal(operating_cf) - to_decimal(capex) if operating_cf and capex else None,  # free_cash_flow
+                    to_decimal(cash_and_equivalents),
+                    to_decimal(short_term_debt),
+                    to_decimal(long_term_debt),
+                    to_decimal(bonds_payable),
+                    to_decimal(current_portion_of_long_term_debt),
+                    to_decimal(interest_expense)
                 ))
 
             except Exception as e:
@@ -275,12 +296,20 @@ def import_financial_statements(code, name):
                 INSERT INTO financial_statements (
                     stock_code, report_year, report_type, revenue, net_profit,
                     total_assets, total_liabilities, total_equity,
-                    operating_cash_flow, investing_cash_flow, financing_cash_flow, free_cash_flow
+                    operating_cash_flow, investing_cash_flow, financing_cash_flow, free_cash_flow,
+                    cash_and_equivalents, short_term_debt, long_term_debt,
+                    bonds_payable, current_portion_of_long_term_debt, interest_expense
                 ) VALUES %s
                 ON CONFLICT (stock_code, report_year, report_type) DO UPDATE SET
                     revenue = EXCLUDED.revenue,
                     net_profit = EXCLUDED.net_profit,
                     total_assets = EXCLUDED.total_assets,
+                    cash_and_equivalents = EXCLUDED.cash_and_equivalents,
+                    short_term_debt = EXCLUDED.short_term_debt,
+                    long_term_debt = EXCLUDED.long_term_debt,
+                    bonds_payable = EXCLUDED.bonds_payable,
+                    current_portion_of_long_term_debt = EXCLUDED.current_portion_of_long_term_debt,
+                    interest_expense = EXCLUDED.interest_expense,
                     updated_at = CURRENT_TIMESTAMP
             """
             execute_values(cur, insert_sql, financial_data)
@@ -478,55 +507,164 @@ def import_hk_daily_quotes(code, name, years=3):
         return 0
 
 
+def extract_hk_report_item(df, item_name, report_date=None):
+    """从港股财务报表长表中提取指定指标"""
+    if df is None or len(df) == 0:
+        return None
+
+    item_df = df[df['STD_ITEM_NAME'] == item_name]
+    if len(item_df) == 0:
+        return None
+
+    if report_date:
+        # 获取指定报告期的数据
+        item_df = item_df[item_df['REPORT_DATE'] == report_date]
+    else:
+        # 获取最新的数据
+        item_df = item_df.sort_values('REPORT_DATE', ascending=False)
+
+    if len(item_df) == 0:
+        return None
+
+    val = item_df.iloc[0]['AMOUNT']
+    if pd.isna(val):
+        return None
+    return float(val)
+
+
 def import_hk_financial(code, name):
-    """导入港股财务指标"""
+    """导入港股财务数据（使用完整财务报表接口）"""
     print(f"  获取 {code} {name} 财务数据...", end=' ')
 
     try:
-        df = ak.stock_hk_financial_indicator_em(symbol=code)
+        # 获取资产负债表
+        balance_df = ak.stock_financial_hk_report_em(stock=code, symbol="资产负债表")
+        # 获取现金流量表
+        cf_df = ak.stock_financial_hk_report_em(stock=code, symbol="现金流量表")
+        # 获取利润表
+        income_df = ak.stock_financial_hk_report_em(stock=code, symbol="利润表")
 
-        if df is None or len(df) == 0:
+        if balance_df is None or len(balance_df) == 0:
             print("❌ 无数据")
             return 0
 
         conn = get_db_connection()
         cur = conn.cursor()
 
-        # 港股财务指标是单行数据，取当前年份
-        report_year = datetime.now().year
+        # 获取所有可用的报告期（年报）
+        report_dates = balance_df[balance_df['REPORT_DATE'].str.contains('12-31', na=False)]['REPORT_DATE'].unique()
+        report_dates = sorted(report_dates, reverse=True)[:5]  # 最近5年
 
-        def to_decimal(val):
-            if val is None or pd.isna(val):
-                return None
+        count = 0
+        for report_date in report_dates:
             try:
-                return float(val)
-            except:
-                return None
+                # 提取报告年份
+                report_year = int(report_date[:4])
 
-        # 提取关键指标
-        revenue = to_decimal(df.get('营业总收入', [None])[0] if '营业总收入' in df.columns else None)
-        net_profit = to_decimal(df.get('净利润', [None])[0] if '净利润' in df.columns else None)
-        roe = to_decimal(df.get('股东权益回报率(%)', [None])[0] if '股东权益回报率(%)' in df.columns else None)
-        eps = to_decimal(df.get('基本每股收益(元)', [None])[0] if '基本每股收益(元)' in df.columns else None)
+                # 从资产负债表提取
+                total_assets = extract_hk_report_item(balance_df, '总资产', report_date)
+                total_liabilities = extract_hk_report_item(balance_df, '总负债', report_date)
+                total_equity = extract_hk_report_item(balance_df, '净资产', report_date)
+                cash_and_equivalents = extract_hk_report_item(balance_df, '现金及等价物', report_date)
+                short_deposit = extract_hk_report_item(balance_df, '短期存款', report_date)
+                short_term_debt = extract_hk_report_item(balance_df, '短期贷款', report_date)
+                long_term_debt = extract_hk_report_item(balance_df, '长期贷款', report_date)
+                # 融资租赁负债也算有息负债
+                lease_liability_current = extract_hk_report_item(balance_df, '融资租赁负债(流动)', report_date)
+                lease_liability_noncurrent = extract_hk_report_item(balance_df, '融资租赁负债(非流动)', report_date)
 
-        insert_sql = """
-            INSERT INTO financial_statements (
-                stock_code, report_year, report_type, revenue, net_profit, roe, eps
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT (stock_code, report_year, report_type) DO UPDATE SET
-                revenue = EXCLUDED.revenue,
-                net_profit = EXCLUDED.net_profit,
-                roe = EXCLUDED.roe,
-                eps = EXCLUDED.eps,
-                updated_at = CURRENT_TIMESTAMP
-        """
-        cur.execute(insert_sql, (code, report_year, 'annual', revenue, net_profit, roe, eps))
+                # 合并现金：现金及等价物 + 短期存款
+                if cash_and_equivalents is not None and short_deposit is not None:
+                    cash_and_equivalents = cash_and_equivalents + short_deposit
+                elif short_deposit is not None:
+                    cash_and_equivalents = short_deposit
+
+                # 从现金流量表提取
+                operating_cash_flow = extract_hk_report_item(cf_df, '经营业务现金净额', report_date)
+                investing_cash_flow = extract_hk_report_item(cf_df, '投资业务现金净额', report_date)
+                financing_cash_flow = extract_hk_report_item(cf_df, '融资业务现金净额', report_date)
+                capex = extract_hk_report_item(cf_df, '购建固定资产', report_date)
+                capex_intangible = extract_hk_report_item(cf_df, '购建无形资产及其他资产', report_date)
+                interest_paid = extract_hk_report_item(cf_df, '已付利息(融资)', report_date)
+
+                # 合并CapEx
+                if capex is not None and capex_intangible is not None:
+                    capex = abs(capex) + abs(capex_intangible)
+                elif capex is not None:
+                    capex = abs(capex)
+                elif capex_intangible is not None:
+                    capex = abs(capex_intangible)
+
+                # 计算自由现金流
+                free_cash_flow = None
+                if operating_cash_flow is not None and capex is not None:
+                    free_cash_flow = operating_cash_flow - capex
+
+                # 从利润表提取 (港股指标名称与A股不同)
+                revenue = extract_hk_report_item(income_df, '营业额', report_date)
+                if revenue is None:
+                    revenue = extract_hk_report_item(income_df, '营运收入', report_date)
+                net_profit = extract_hk_report_item(income_df, '股东应占溢利', report_date)
+                if net_profit is None:
+                    net_profit = extract_hk_report_item(income_df, '除税后溢利', report_date)
+                interest_expense = extract_hk_report_item(income_df, '融资成本', report_date)
+
+                # 计算资产负债率
+                asset_liability_ratio = None
+                if total_assets and total_liabilities:
+                    asset_liability_ratio = (total_liabilities / total_assets) * 100
+
+                # 计算ROE
+                roe = None
+                if net_profit and total_equity and total_equity > 0:
+                    roe = (net_profit / total_equity) * 100
+
+                insert_sql = """
+                    INSERT INTO financial_statements (
+                        stock_code, report_year, report_type,
+                        revenue, net_profit, total_assets, total_liabilities, total_equity,
+                        operating_cash_flow, investing_cash_flow, financing_cash_flow,
+                        free_cash_flow, roe, asset_liability_ratio,
+                        cash_and_equivalents, short_term_debt, long_term_debt,
+                        interest_expense
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (stock_code, report_year, report_type) DO UPDATE SET
+                        revenue = EXCLUDED.revenue,
+                        net_profit = EXCLUDED.net_profit,
+                        total_assets = EXCLUDED.total_assets,
+                        total_liabilities = EXCLUDED.total_liabilities,
+                        total_equity = EXCLUDED.total_equity,
+                        operating_cash_flow = EXCLUDED.operating_cash_flow,
+                        investing_cash_flow = EXCLUDED.investing_cash_flow,
+                        financing_cash_flow = EXCLUDED.financing_cash_flow,
+                        free_cash_flow = EXCLUDED.free_cash_flow,
+                        roe = EXCLUDED.roe,
+                        asset_liability_ratio = EXCLUDED.asset_liability_ratio,
+                        cash_and_equivalents = EXCLUDED.cash_and_equivalents,
+                        short_term_debt = EXCLUDED.short_term_debt,
+                        long_term_debt = EXCLUDED.long_term_debt,
+                        interest_expense = EXCLUDED.interest_expense,
+                        updated_at = CURRENT_TIMESTAMP
+                """
+                cur.execute(insert_sql, (
+                    code, report_year, 'annual',
+                    revenue, net_profit, total_assets, total_liabilities, total_equity,
+                    operating_cash_flow, investing_cash_flow, financing_cash_flow,
+                    free_cash_flow, roe, asset_liability_ratio,
+                    cash_and_equivalents, short_term_debt, long_term_debt,
+                    interest_expense
+                ))
+                count += 1
+            except Exception as e:
+                print(f"\n    {report_date} 处理失败: {e}")
+                continue
+
         conn.commit()
         cur.close()
         conn.close()
 
-        print(f"✅ 1 期")
-        return 1
+        print(f"✅ {count} 期")
+        return count
 
     except Exception as e:
         print(f"❌ 错误: {e}")
