@@ -2,6 +2,7 @@
 import { ref, computed, onMounted, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { stockApi } from '/@src/services/api'
+import VueApexCharts from 'vue3-apexcharts'
 
 useHead({
   title: '股票详情 - 龟龟投资',
@@ -92,6 +93,103 @@ function getValuationClass(isOvervalued: boolean | null): string {
 // 当前估值数据
 const currentValuation = computed(() => {
   return customValuation.value || stockData.value?.valuation
+})
+
+// 净利润趋势图配置
+const profitChartOptions = computed(() => {
+  if (!stockData.value?.historicalData?.profitTrend) return null
+
+  const years = stockData.value.historicalData.profitTrend.map((item: any) => item.year.toString())
+  const netProfits = stockData.value.historicalData.profitTrend.map((item: any) =>
+    item.netProfit ? (item.netProfit / 100000000).toFixed(2) : 0
+  )
+  const revenues = stockData.value.historicalData.profitTrend.map((item: any) =>
+    item.revenue ? (item.revenue / 100000000).toFixed(2) : 0
+  )
+
+  return {
+    series: [
+      { name: '营收', data: revenues },
+      { name: '净利润', data: netProfits }
+    ],
+    chart: {
+      type: 'line',
+      height: 300,
+      toolbar: { show: false }
+    },
+    colors: ['#7c3aed', '#10b981'],
+    stroke: { curve: 'smooth', width: 3 },
+    xaxis: { categories: years },
+    yaxis: { title: { text: '金额（亿元）' } },
+    dataLabels: { enabled: true },
+    legend: { position: 'top' }
+  }
+})
+
+// FCF趋势图配置
+const fcfChartOptions = computed(() => {
+  if (!stockData.value?.historicalData?.profitTrend) return null
+
+  const years = stockData.value.historicalData.profitTrend.map((item: any) => item.year.toString())
+  const fcf = stockData.value.historicalData.profitTrend.map((item: any) =>
+    item.freeCashFlow ? (item.freeCashFlow / 100000000).toFixed(2) : 0
+  )
+  const ocf = stockData.value.historicalData.profitTrend.map((item: any) =>
+    item.operatingCashFlow ? (item.operatingCashFlow / 100000000).toFixed(2) : 0
+  )
+
+  return {
+    series: [
+      { name: '经营现金流', data: ocf },
+      { name: '自由现金流', data: fcf }
+    ],
+    chart: {
+      type: 'bar',
+      height: 300,
+      toolbar: { show: false }
+    },
+    colors: ['#3b82f6', '#06b6d4'],
+    plotOptions: {
+      bar: { columnWidth: '60%', dataLabels: { position: 'top' } }
+    },
+    xaxis: { categories: years },
+    yaxis: { title: { text: '金额（亿元）' } },
+    dataLabels: { enabled: true, offsetY: -20 },
+    legend: { position: 'top' }
+  }
+})
+
+// 分红趋势图配置
+const dividendChartOptions = computed(() => {
+  if (!stockData.value?.historicalData?.dividendHistory) return null
+
+  const years = stockData.value.historicalData.dividendHistory
+    .slice(0, 5)
+    .reverse()
+    .map((item: any) => item.year.toString())
+  const dividends = stockData.value.historicalData.dividendHistory
+    .slice(0, 5)
+    .reverse()
+    .map((item: any) => item.cashDividend ? parseFloat(item.cashDividend).toFixed(4) : 0)
+
+  return {
+    series: [{ name: '每股分红', data: dividends }],
+    chart: {
+      type: 'area',
+      height: 300,
+      toolbar: { show: false }
+    },
+    colors: ['#f59e0b'],
+    fill: {
+      type: 'gradient',
+      gradient: { shadeIntensity: 1, opacityFrom: 0.7, opacityTo: 0.3 }
+    },
+    stroke: { curve: 'smooth', width: 2 },
+    xaxis: { categories: years },
+    yaxis: { title: { text: '每股分红（元）' } },
+    dataLabels: { enabled: true },
+    legend: { position: 'top' }
+  }
 })
 
 // 监听参数变化
@@ -359,24 +457,85 @@ onMounted(() => {
 
                   <!-- 计算参数详情（可展开） -->
                   <details class="mt-3">
-                    <summary class="has-text-grey is-size-7" style="cursor: pointer;">查看计算详情</summary>
-                    <div class="mt-2 pt-2" style="border-top: 1px dashed var(--border);">
-                      <div class="is-flex is-justify-content-space-between mb-1 is-size-7">
-                        <span class="has-text-grey">预计分红</span>
-                        <span>{{ formatBillion(currentValuation.params?.expectedDividend) }}</span>
+                    <summary class="has-text-grey is-size-7" style="cursor: pointer;">
+                      <strong>查看计算详情</strong> ▼
+                    </summary>
+                    <div class="mt-3 pt-3" style="border-top: 1px dashed var(--border);">
+                      <p class="is-size-7 has-text-grey mb-3">
+                        <strong>穿透回报率计算逻辑：</strong>
+                      </p>
+
+                      <!-- 步骤1：净利润基础 -->
+                      <div class="mb-3 p-2" style="background-color: #fafafa; border-radius: 4px;">
+                        <div class="is-flex is-justify-content-space-between mb-1 is-size-7">
+                          <span class="has-text-grey">① 最新年度净利润</span>
+                          <span>{{
+                            stockData.historicalData.profitTrend.length > 0
+                              ? formatBillion(stockData.historicalData.profitTrend[stockData.historicalData.profitTrend.length - 1].netProfit)
+                              : '-'
+                          }}</span>
+                        </div>
+                        <div class="is-flex is-justify-content-space-between mb-1 is-size-7">
+                          <span class="has-text-grey">② 增长系数</span>
+                          <span class="has-text-info">{{ currentValuation.params?.growthFactor }}</span>
+                        </div>
+                        <div class="is-flex is-justify-content-space-between is-size-7">
+                          <span class="has-text-grey has-text-weight-bold">= 保守净利润</span>
+                          <span class="has-text-weight-bold">{{ formatBillion(currentValuation.params?.conservativeProfit * 100000000) }}</span>
+                        </div>
                       </div>
-                      <div class="is-flex is-justify-content-space-between mb-1 is-size-7">
-                        <span class="has-text-grey">回购金额</span>
-                        <span class="has-text-info">{{ formatBillion(currentValuation.params?.buybackAmount) }}</span>
+
+                      <!-- 步骤2：分红计算 -->
+                      <div class="mb-3 p-2" style="background-color: #fafafa; border-radius: 4px;">
+                        <div class="is-flex is-justify-content-space-between mb-1 is-size-7">
+                          <span class="has-text-grey">③ 股息支付率</span>
+                          <span>{{ formatNumber(stockData.coreIndicators.payoutRatio * 100) }}%</span>
+                        </div>
+                        <div class="is-flex is-justify-content-space-between is-size-7">
+                          <span class="has-text-grey has-text-weight-bold">= 预计分红</span>
+                          <span class="has-text-weight-bold">{{ formatBillion(currentValuation.params?.expectedDividend * 100000000) }}</span>
+                        </div>
                       </div>
-                      <div class="is-flex is-justify-content-space-between mb-2 is-size-7">
-                        <span class="has-text-grey has-text-weight-bold">总现金回报</span>
-                        <span class="has-text-weight-bold">{{ formatBillion(currentValuation.params?.totalReturn) }}</span>
+
+                      <!-- 步骤3：总回报 -->
+                      <div class="mb-3 p-2" style="background-color: #fff3cd; border-radius: 4px;">
+                        <div class="is-flex is-justify-content-space-between mb-1 is-size-7">
+                          <span class="has-text-grey">预计分红</span>
+                          <span>{{ formatBillion(currentValuation.params?.expectedDividend * 100000000) }}</span>
+                        </div>
+                        <div class="is-flex is-justify-content-space-between mb-1 is-size-7">
+                          <span class="has-text-grey">④ 注销式回购</span>
+                          <span class="has-text-info">{{ formatBillion(currentValuation.params?.buybackAmount * 100000000) }}</span>
+                        </div>
+                        <div class="is-flex is-justify-content-space-between is-size-7">
+                          <span class="has-text-grey has-text-weight-bold">= 总现金回报</span>
+                          <span class="has-text-weight-bold has-text-success">{{ formatBillion(currentValuation.params?.totalReturn * 100000000) }}</span>
+                        </div>
                       </div>
-                      <div class="is-flex is-justify-content-space-between is-size-7">
-                        <span class="has-text-grey">每股回报</span>
-                        <span>¥{{ formatNumber(currentValuation.params?.dividendPerShare) }}</span>
+
+                      <!-- 步骤4：可接受价格 -->
+                      <div class="mb-2 p-2" style="background-color: #e7f3ff; border-radius: 4px;">
+                        <div class="is-flex is-justify-content-space-between mb-1 is-size-7">
+                          <span class="has-text-grey">⑤ 总股本</span>
+                          <span>{{ formatNumber(stockData.quote.totalShares) }}亿股</span>
+                        </div>
+                        <div class="is-flex is-justify-content-space-between mb-1 is-size-7">
+                          <span class="has-text-grey">= 每股回报</span>
+                          <span>¥{{ formatNumber(currentValuation.params?.dividendPerShare) }}</span>
+                        </div>
+                        <div class="is-flex is-justify-content-space-between mb-1 is-size-7">
+                          <span class="has-text-grey">⑥ 目标股息率</span>
+                          <span class="has-text-info">{{ formatNumber(currentValuation.params?.targetYield * 100) }}%</span>
+                        </div>
+                        <div class="is-flex is-justify-content-space-between is-size-7">
+                          <span class="has-text-grey has-text-weight-bold">= 可接受价格</span>
+                          <span class="has-text-weight-bold has-text-primary is-size-6">¥{{ formatNumber(currentValuation.acceptablePrice) }}</span>
+                        </div>
                       </div>
+
+                      <p class="is-size-7 has-text-grey-light mt-2" style="font-style: italic;">
+                        公式：可接受价格 = (保守净利润 × 支付率 + 回购) / 总股本 / 目标股息率
+                      </p>
                     </div>
                   </details>
                 </div>
@@ -391,6 +550,59 @@ onMounted(() => {
       </div>
 
       <!-- 历史数据 -->
+      <!-- 趋势图 -->
+      <div class="columns">
+        <div class="column is-12">
+          <VCard>
+            <template #header>
+              <h3 class="title is-5 mb-0">财务趋势分析</h3>
+            </template>
+
+            <div class="columns is-multiline">
+              <!-- 净利润与营收趋势 -->
+              <div class="column is-6">
+                <h4 class="title is-6 has-text-primary mb-3">净利润与营收趋势</h4>
+                <VueApexCharts
+                  v-if="profitChartOptions"
+                  type="line"
+                  height="300"
+                  :options="profitChartOptions"
+                  :series="profitChartOptions.series"
+                />
+                <div v-else class="has-text-centered py-5 has-text-grey">暂无数据</div>
+              </div>
+
+              <!-- 现金流趋势 -->
+              <div class="column is-6">
+                <h4 class="title is-6 has-text-info mb-3">现金流趋势</h4>
+                <VueApexCharts
+                  v-if="fcfChartOptions"
+                  type="bar"
+                  height="300"
+                  :options="fcfChartOptions"
+                  :series="fcfChartOptions.series"
+                />
+                <div v-else class="has-text-centered py-5 has-text-grey">暂无数据</div>
+              </div>
+
+              <!-- 分红趋势 -->
+              <div class="column is-12">
+                <h4 class="title is-6 has-text-warning mb-3">分红趋势（近5年）</h4>
+                <VueApexCharts
+                  v-if="dividendChartOptions"
+                  type="area"
+                  height="300"
+                  :options="dividendChartOptions"
+                  :series="dividendChartOptions.series"
+                />
+                <div v-else class="has-text-centered py-5 has-text-grey">暂无数据</div>
+              </div>
+            </div>
+          </VCard>
+        </div>
+      </div>
+
+      <!-- 历史数据表格 -->
       <div class="columns">
         <div class="column is-6">
           <VCard>
