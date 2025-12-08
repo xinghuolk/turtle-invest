@@ -42,31 +42,15 @@ router.get('/analysis/:stockCode', async (req, res, next) => {
  * POST /api/analysis/:stockCode/valuation
  * 重新计算估值（参数调整）
  */
-router.post('/analysis/:stockCode/valuation', async (req, res) => {
+router.post('/analysis/:stockCode/valuation', async (req, res, next) => {
   try {
-    const { stockCode } = req.params;
-    const { targetYield = 0.05, growthFactor = 0.8 } = req.body;
+    // 验证股票代码
+    const stockCode = validateStockCode(req.params.stockCode);
 
-    // 参数验证
-    if (targetYield < 0.01 || targetYield > 0.2) {
-      return res.status(400).json({
-        success: false,
-        error: {
-          code: 'INVALID_PARAM',
-          message: '目标股息率应在1%-20%之间'
-        }
-      });
-    }
-
-    if (growthFactor < 0 || growthFactor > 2) {
-      return res.status(400).json({
-        success: false,
-        error: {
-          code: 'INVALID_PARAM',
-          message: '增长系数应在0-2之间'
-        }
-      });
-    }
+    // 使用validator验证参数
+    const { validateTargetYield, validateGrowthFactor } = require('../utils/validator');
+    const targetYield = validateTargetYield(req.body.targetYield);
+    const growthFactor = validateGrowthFactor(req.body.growthFactor);
 
     const valuation = await analysisService.recalculateValuation(
       stockCode,
@@ -89,14 +73,7 @@ router.post('/analysis/:stockCode/valuation', async (req, res) => {
       data: valuation
     });
   } catch (error) {
-    console.error('Valuation error:', error);
-    res.status(500).json({
-      success: false,
-      error: {
-        code: 'VALUATION_ERROR',
-        message: error.message
-      }
-    });
+    next(error);
   }
 });
 
@@ -104,67 +81,41 @@ router.post('/analysis/:stockCode/valuation', async (req, res) => {
  * POST /api/analysis/:stockCode/backtest
  * 历史年份回测估值
  */
-router.post('/analysis/:stockCode/backtest', async (req, res) => {
+router.post('/analysis/:stockCode/backtest', async (req, res, next) => {
   try {
-    const { stockCode } = req.params;
-    const { year, years, targetYield = 0.05, growthFactor = 0.8 } = req.body;
+    // 验证股票代码
+    const stockCode = validateStockCode(req.params.stockCode);
 
-    // 参数验证
-    if (targetYield < 0.01 || targetYield > 0.2) {
-      return res.status(400).json({
-        success: false,
-        error: {
-          code: 'INVALID_PARAM',
-          message: '目标股息率应在1%-20%之间'
-        }
-      });
-    }
+    // 使用validator验证参数
+    const { validateTargetYield, validateGrowthFactor, validateYear, validateYears } = require('../utils/validator');
+    const targetYield = validateTargetYield(req.body.targetYield);
+    const growthFactor = validateGrowthFactor(req.body.growthFactor);
 
-    if (growthFactor < 0 || growthFactor > 2) {
-      return res.status(400).json({
-        success: false,
-        error: {
-          code: 'INVALID_PARAM',
-          message: '增长系数应在0-2之间'
-        }
-      });
-    }
+    const { year, years } = req.body;
 
     let result;
 
     if (years && Array.isArray(years) && years.length > 0) {
-      // 批量回测多个年份
-      if (years.length > 10) {
-        return res.status(400).json({
-          success: false,
-          error: {
-            code: 'INVALID_PARAM',
-            message: '最多支持回测10个年份'
-          }
-        });
-      }
+      // 批量回测多个年份 - 验证年份数组
+      const validatedYears = validateYears(years);
       result = await analysisService.backtestMultipleYears(
         stockCode,
-        years,
+        validatedYears,
         targetYield,
         growthFactor
       );
     } else if (year) {
       // 单年份回测
+      const validatedYear = validateYear(year);
       result = await analysisService.backtestValuation(
         stockCode,
-        year,
+        validatedYear,
         targetYield,
         growthFactor
       );
     } else {
-      return res.status(400).json({
-        success: false,
-        error: {
-          code: 'INVALID_PARAM',
-          message: '请提供year或years参数'
-        }
-      });
+      const { ValidationError } = require('../utils/errors');
+      throw new ValidationError('请提供year或years参数', '请提供year或years参数');
     }
 
     if (!result) {
@@ -182,14 +133,7 @@ router.post('/analysis/:stockCode/backtest', async (req, res) => {
       data: result
     });
   } catch (error) {
-    console.error('Backtest error:', error);
-    res.status(500).json({
-      success: false,
-      error: {
-        code: 'BACKTEST_ERROR',
-        message: error.message
-      }
-    });
+    next(error);
   }
 });
 
@@ -197,40 +141,20 @@ router.post('/analysis/:stockCode/backtest', async (req, res) => {
  * GET /api/analysis/:stockCode/sensitivity
  * 敏感性分析：生成目标价矩阵
  */
-router.get('/analysis/:stockCode/sensitivity', async (req, res) => {
+router.get('/analysis/:stockCode/sensitivity', async (req, res, next) => {
   try {
-    const { stockCode } = req.params;
-    const { targetYield, growthFactor } = req.query;
+    // 验证股票代码
+    const stockCode = validateStockCode(req.params.stockCode);
 
-    // 解析参数
-    const parsedTargetYield = targetYield ? parseFloat(targetYield) : 0.05;
-    const parsedGrowthFactor = growthFactor ? parseFloat(growthFactor) : 0.8;
-
-    // 参数验证
-    if (parsedTargetYield < 0.01 || parsedTargetYield > 0.2) {
-      return res.status(400).json({
-        success: false,
-        error: {
-          code: 'INVALID_PARAM',
-          message: '目标股息率应在1%-20%之间'
-        }
-      });
-    }
-
-    if (parsedGrowthFactor < 0 || parsedGrowthFactor > 2) {
-      return res.status(400).json({
-        success: false,
-        error: {
-          code: 'INVALID_PARAM',
-          message: '增长系数应在0-2之间'
-        }
-      });
-    }
+    // 使用validator验证参数(query参数)
+    const { validateTargetYield, validateGrowthFactor } = require('../utils/validator');
+    const targetYield = validateTargetYield(req.query.targetYield);
+    const growthFactor = validateGrowthFactor(req.query.growthFactor);
 
     const sensitivity = await analysisService.sensitivityAnalysis(
       stockCode,
-      parsedTargetYield,
-      parsedGrowthFactor
+      targetYield,
+      growthFactor
     );
 
     if (!sensitivity) {
@@ -248,14 +172,7 @@ router.get('/analysis/:stockCode/sensitivity', async (req, res) => {
       data: sensitivity
     });
   } catch (error) {
-    console.error('Sensitivity analysis error:', error);
-    res.status(500).json({
-      success: false,
-      error: {
-        code: 'SENSITIVITY_ERROR',
-        message: error.message
-      }
-    });
+    next(error);
   }
 });
 
