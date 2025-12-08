@@ -83,6 +83,38 @@ async function recalculateValuation() {
   }
 }
 
+// 预设场景
+function applyPreset(preset: 'conservative' | 'balanced' | 'optimistic') {
+  switch (preset) {
+    case 'conservative':
+      targetYield.value = 7    // 保守：要求7%股息率
+      growthFactor.value = 0.6 // 保守：0.6增长系数
+      break
+    case 'balanced':
+      targetYield.value = 5    // 均衡：要求5%股息率
+      growthFactor.value = 0.8 // 均衡：0.8增长系数
+      break
+    case 'optimistic':
+      targetYield.value = 3    // 乐观：要求3%股息率
+      growthFactor.value = 1.0 // 乐观：1.0增长系数
+      break
+  }
+}
+
+// 重置为默认值
+function resetToDefault() {
+  targetYield.value = 5
+  growthFactor.value = 0.8
+}
+
+// 安全边际百分比
+const safetyMargin = computed(() => {
+  if (!currentValuation.value?.acceptablePrice || !currentValuation.value?.currentPrice) {
+    return null
+  }
+  return ((currentValuation.value.acceptablePrice - currentValuation.value.currentPrice) / currentValuation.value.currentPrice * 100)
+})
+
 // 格式化数字
 function formatNumber(value: number | null, decimals = 2): string {
   if (value === null || value === undefined) return '-'
@@ -481,10 +513,38 @@ onMounted(() => {
             <div class="columns">
               <!-- 参数调整 -->
               <div class="column is-6">
+                <!-- 预设场景按钮 -->
+                <div class="field is-grouped mb-4">
+                  <p class="control">
+                    <button class="button is-small is-success is-light" @click="applyPreset('conservative')">
+                      <span class="icon"><i class="fas fa-shield-alt"></i></span>
+                      <span>保守</span>
+                    </button>
+                  </p>
+                  <p class="control">
+                    <button class="button is-small is-info is-light" @click="applyPreset('balanced')">
+                      <span class="icon"><i class="fas fa-balance-scale"></i></span>
+                      <span>均衡</span>
+                    </button>
+                  </p>
+                  <p class="control">
+                    <button class="button is-small is-warning is-light" @click="applyPreset('optimistic')">
+                      <span class="icon"><i class="fas fa-rocket"></i></span>
+                      <span>乐观</span>
+                    </button>
+                  </p>
+                  <p class="control">
+                    <button class="button is-small" @click="resetToDefault">
+                      <span class="icon"><i class="fas fa-redo"></i></span>
+                      <span>重置</span>
+                    </button>
+                  </p>
+                </div>
+
                 <div class="mb-5">
                   <label class="label is-small">
-                    目标股息率: <strong>{{ targetYield }}%</strong>
-                    <span class="has-text-grey is-size-7 ml-2">(越高越严格)</span>
+                    目标股息率: <strong class="has-text-primary">{{ targetYield }}%</strong>
+                    <span class="has-text-grey is-size-7 ml-2">(投资回报要求)</span>
                   </label>
                   <input
                     type="range"
@@ -494,16 +554,16 @@ onMounted(() => {
                     step="0.5"
                     class="slider is-fullwidth is-primary"
                   />
-                  <div class="is-flex is-justify-content-space-between is-size-7 has-text-grey">
-                    <span>1%</span>
-                    <span>10%</span>
+                  <div class="is-flex is-justify-content-space-between is-size-7 has-text-grey mt-1">
+                    <span>1% (宽松)</span>
+                    <span>10% (严格)</span>
                   </div>
                 </div>
 
                 <div>
                   <label class="label is-small">
-                    增长系数: <strong>{{ growthFactor }}</strong>
-                    <span class="has-text-grey is-size-7 ml-2">(1=无增长, 0.8=保守)</span>
+                    增长系数: <strong class="has-text-info">{{ growthFactor }}</strong>
+                    <span class="has-text-grey is-size-7 ml-2">(对未来利润预期)</span>
                   </label>
                   <input
                     type="range"
@@ -513,10 +573,19 @@ onMounted(() => {
                     step="0.05"
                     class="slider is-fullwidth is-info"
                   />
-                  <div class="is-flex is-justify-content-space-between is-size-7 has-text-grey">
-                    <span>0.5</span>
-                    <span>1.5</span>
+                  <div class="is-flex is-justify-content-space-between is-size-7 has-text-grey mt-1">
+                    <span>0.5 (悲观)</span>
+                    <span>0.8 (保守)</span>
+                    <span>1.0 (中性)</span>
+                    <span>1.5 (乐观)</span>
                   </div>
+                </div>
+
+                <!-- 预设说明 -->
+                <div class="notification is-light is-info mt-4 p-3">
+                  <p class="is-size-7">
+                    <strong>💡 提示：</strong>保守场景适用于高风险行业或周期性股票；均衡场景适用于稳健成长股；乐观场景适用于高成长性股票。
+                  </p>
                 </div>
               </div>
 
@@ -534,14 +603,46 @@ onMounted(() => {
                     <span class="is-size-5">¥{{ formatNumber(currentValuation.currentPrice) }}</span>
                   </div>
                   <hr class="my-3" />
+
+                  <!-- 估值判断 -->
                   <div class="has-text-centered mb-3">
-                    <span
-                      class="is-size-5 has-text-weight-bold"
-                      :class="getValuationClass(currentValuation.isOvervalued)"
+                    <div
+                      class="p-3"
+                      :style="{
+                        backgroundColor: currentValuation.isOvervalued ? '#ffe0e0' : '#e0ffe0',
+                        borderRadius: '8px'
+                      }"
                     >
-                      {{ currentValuation.isOvervalued ? '高估' : '低估' }}
-                      ¥{{ formatNumber(Math.abs(currentValuation.priceDiff)) }}
-                    </span>
+                      <p class="is-size-7 has-text-grey mb-1">估值判断</p>
+                      <p class="is-size-4 has-text-weight-bold" :class="getValuationClass(currentValuation.isOvervalued)">
+                        {{ currentValuation.isOvervalued ? '⚠️ 高估' : '✅ 低估' }}
+                      </p>
+                      <p class="is-size-6 has-text-weight-semibold">
+                        ¥{{ formatNumber(Math.abs(currentValuation.priceDiff)) }}
+                      </p>
+                    </div>
+                  </div>
+
+                  <!-- 安全边际 -->
+                  <div v-if="safetyMargin !== null" class="mb-3">
+                    <div class="is-flex is-justify-content-space-between mb-2">
+                      <span class="is-size-7 has-text-grey">安全边际</span>
+                      <span
+                        class="is-size-6 has-text-weight-bold"
+                        :class="safetyMargin > 0 ? 'has-text-success' : 'has-text-danger'"
+                      >
+                        {{ safetyMargin > 0 ? '+' : '' }}{{ formatNumber(safetyMargin) }}%
+                      </span>
+                    </div>
+                    <progress
+                      class="progress"
+                      :class="safetyMargin > 0 ? 'is-success' : 'is-danger'"
+                      :value="Math.min(Math.abs(safetyMargin), 100)"
+                      max="100"
+                    ></progress>
+                    <p class="is-size-7 has-text-grey has-text-centered mt-1">
+                      {{ safetyMargin > 30 ? '安全边际充足' : safetyMargin > 0 ? '有一定安全边际' : '无安全边际，谨慎投资' }}
+                    </p>
                   </div>
 
                   <!-- 计算参数详情（可展开） -->
