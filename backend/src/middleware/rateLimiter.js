@@ -1,5 +1,4 @@
 const rateLimit = require('express-rate-limit');
-const { RateLimitError } = require('../utils/errors');
 
 /**
  * 通用API限制器 - 15分钟内100个请求
@@ -16,10 +15,7 @@ const generalLimiter = rateLimit({
   },
   standardHeaders: true, // 返回rate limit信息在 `RateLimit-*` headers
   legacyHeaders: false, // 禁用 `X-RateLimit-*` headers
-  skip: (req) => req.path === '/api/health', // 健康检查不限制
-  handler: (req, res) => {
-    throw new RateLimitError('请求过于频繁，请15分钟后再试');
-  }
+  skip: (req) => req.path === '/api/health' // 健康检查不限制
 });
 
 /**
@@ -37,10 +33,7 @@ const strictLimiter = rateLimit({
     }
   },
   standardHeaders: true,
-  legacyHeaders: false,
-  handler: (req, res) => {
-    throw new RateLimitError('计算请求过于频繁，请1分钟后再试');
-  }
+  legacyHeaders: false
 });
 
 module.exports = {
