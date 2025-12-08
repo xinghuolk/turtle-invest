@@ -39,6 +39,7 @@ export default defineConfig({
   // development server configuration
   server: {
     port: 3010,
+    host: '0.0.0.0', // 监听所有网络接口
   },
   // Predefine dependencies in order to prevent reloading them in the browser during development.
   optimizeDeps: {

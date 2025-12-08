@@ -314,7 +314,7 @@ onMounted(() => {
                     <span class="is-size-5">¥{{ formatNumber(currentValuation.currentPrice) }}</span>
                   </div>
                   <hr class="my-3" />
-                  <div class="has-text-centered">
+                  <div class="has-text-centered mb-3">
                     <span
                       class="is-size-5 has-text-weight-bold"
                       :class="getValuationClass(currentValuation.isOvervalued)"
@@ -323,6 +323,29 @@ onMounted(() => {
                       ¥{{ formatNumber(Math.abs(currentValuation.priceDiff)) }}
                     </span>
                   </div>
+
+                  <!-- 计算参数详情（可展开） -->
+                  <details class="mt-3">
+                    <summary class="has-text-grey is-size-7" style="cursor: pointer;">查看计算详情</summary>
+                    <div class="mt-2 pt-2" style="border-top: 1px dashed var(--border);">
+                      <div class="is-flex is-justify-content-space-between mb-1 is-size-7">
+                        <span class="has-text-grey">预计分红</span>
+                        <span>{{ formatBillion(currentValuation.params?.expectedDividend) }}</span>
+                      </div>
+                      <div class="is-flex is-justify-content-space-between mb-1 is-size-7">
+                        <span class="has-text-grey">回购金额</span>
+                        <span class="has-text-info">{{ formatBillion(currentValuation.params?.buybackAmount) }}</span>
+                      </div>
+                      <div class="is-flex is-justify-content-space-between mb-2 is-size-7">
+                        <span class="has-text-grey has-text-weight-bold">总现金回报</span>
+                        <span class="has-text-weight-bold">{{ formatBillion(currentValuation.params?.totalReturn) }}</span>
+                      </div>
+                      <div class="is-flex is-justify-content-space-between is-size-7">
+                        <span class="has-text-grey">每股回报</span>
+                        <span>¥{{ formatNumber(currentValuation.params?.dividendPerShare) }}</span>
+                      </div>
+                    </div>
+                  </details>
                 </div>
                 <div v-else class="has-text-centered py-4 has-text-grey">
                   <span v-if="valuationLoading">计算中...</span>
@@ -348,7 +371,7 @@ onMounted(() => {
                   <th>年度</th>
                   <th class="has-text-right">营收</th>
                   <th class="has-text-right">净利润</th>
-                  <th class="has-text-right">经营现金流</th>
+                  <th class="has-text-right">回购金额</th>
                 </tr>
               </thead>
               <tbody>
@@ -356,7 +379,7 @@ onMounted(() => {
                   <td>{{ item.year }}</td>
                   <td class="has-text-right">{{ formatBillion(item.revenue) }}</td>
                   <td class="has-text-right has-text-success">{{ formatBillion(item.netProfit) }}</td>
-                  <td class="has-text-right">{{ formatBillion(item.operatingCashFlow) }}</td>
+                  <td class="has-text-right has-text-info">{{ item.buybackAmount ? formatBillion(item.buybackAmount) : '-' }}</td>
                 </tr>
                 <tr v-if="stockData.historicalData.profitTrend.length === 0">
                   <td colspan="4" class="has-text-centered has-text-grey">暂无数据</td>
