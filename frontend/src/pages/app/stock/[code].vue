@@ -3,6 +3,8 @@ import { ref, computed, onMounted, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { stockApi } from '/@src/services/api'
 import VueApexCharts from 'vue3-apexcharts'
+import SensitivityAnalysis from '/@src/components/SensitivityAnalysis.vue'
+import BacktestPanel from '/@src/components/BacktestPanel.vue'
 
 useHead({
   title: '股票详情 - 龟龟投资',
@@ -950,6 +952,28 @@ onMounted(() => {
               </span>
             </div>
           </VCard>
+        </div>
+      </div>
+
+      <!-- 敏感性分析 -->
+      <div class="columns">
+        <div class="column is-12">
+          <SensitivityAnalysis
+            :stock-code="stockCode"
+            :initial-target-yield="0.05"
+            :initial-growth-factor="0.8"
+          />
+        </div>
+      </div>
+
+      <!-- 历史回测 -->
+      <div class="columns">
+        <div class="column is-12">
+          <BacktestPanel
+            :stock-code="stockCode"
+            :initial-target-yield="0.05"
+            :initial-growth-factor="0.8"
+          />
         </div>
       </div>
 

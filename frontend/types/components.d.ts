@@ -9,6 +9,7 @@ export {}
 declare module 'vue' {
   export interface GlobalComponents {
     AuthLayout: typeof import('./../src/components/layouts/auth/AuthLayout.vue')['default']
+    BacktestPanel: typeof import('./../src/components/BacktestPanel.vue')['default']
     ClientOnly: typeof import('./../src/components/ClientOnly.vue')['default']
     LandingFooter: typeof import('./../src/components/layouts/landing/LandingFooter.vue')['default']
     LandingGrids: typeof import('./../src/components/layouts/landing/LandingGrids.vue')['default']
@@ -36,6 +37,7 @@ declare module 'vue' {
     PageContentWrapper: typeof import('./../src/components/layouts/shared/PageContentWrapper.vue')['default']
     RouterLink: typeof import('vue-router')['RouterLink']
     RouterView: typeof import('vue-router')['RouterView']
+    SensitivityAnalysis: typeof import('./../src/components/SensitivityAnalysis.vue')['default']
     Sidebar: typeof import('./../src/components/layouts/sidebar/Sidebar.vue')['default']
     SidebarItem: typeof import('./../src/components/layouts/sidebar/SidebarItem.vue')['default']
     SidebarLayout: typeof import('./../src/components/layouts/sidebar/SidebarLayout.vue')['default']

@@ -76,6 +76,15 @@ export const stockApi = {
   }) {
     return apiClient.get(`/analysis/${stockCode}/sensitivity`, { params })
   },
+
+  // 历史回测
+  backtest(stockCode: string, params: {
+    years: number[]
+    targetYield: number
+    growthFactor: number
+  }) {
+    return apiClient.post(`/analysis/${stockCode}/backtest`, params)
+  },
 }
 
 export default apiClient
