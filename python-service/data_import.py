@@ -844,8 +844,15 @@ def import_hk_realtime_quotes():
 
 
 def import_hk_buyback_data():
-    """导入港股回购数据（从现金流量表获取多年历史数据）"""
-    print("\n=== 获取港股回购数据 ===")
+    """导入港股注销型回购数据
+
+    验证方法：
+    1. 从现金流量表获取"回购股份"支出
+    2. 从资产负债表获取"股本"数据
+    3. 验证股本是否减少（注销型回购会导致股本减少）
+    4. 只记录确认为注销型的回购（股本减少）
+    """
+    print("\n=== 获取港股注销型回购数据 ===")
 
     conn = get_db_connection()
     cur = conn.cursor()
@@ -856,22 +863,35 @@ def import_hk_buyback_data():
         try:
             print(f"  获取 {code} {info['name']} 回购数据...", end=' ')
 
-            # 从现金流量表获取回购数据
-            df = ak.stock_financial_hk_report_em(stock=code, symbol='现金流量表')
+            # 1. 从现金流量表获取回购支出
+            cashflow_df = ak.stock_financial_hk_report_em(stock=code, symbol='现金流量表')
 
-            if df is None or len(df) == 0:
+            if cashflow_df is None or len(cashflow_df) == 0:
                 print("无数据")
                 continue
 
             # 提取回购股份数据
-            buyback_df = df[df['STD_ITEM_NAME'] == '回购股份'][['REPORT_DATE', 'AMOUNT']].copy()
+            buyback_df = cashflow_df[cashflow_df['STD_ITEM_NAME'] == '回购股份'][['REPORT_DATE', 'AMOUNT']].copy()
 
             if len(buyback_df) == 0:
                 print("无回购记录")
                 continue
 
-            # 更新每年的回购数据到 financial_statements 表
+            # 2. 从资产负债表获取股本数据
+            balance_df = ak.stock_financial_hk_report_em(stock=code, symbol='资产负债表')
+            share_capital_df = balance_df[balance_df['STD_ITEM_NAME'] == '股本'][['REPORT_DATE', 'AMOUNT']].copy()
+
+            if len(share_capital_df) == 0:
+                print("无股本数据，无法验证")
+                continue
+
+            # 按日期排序
+            share_capital_df = share_capital_df.sort_values('REPORT_DATE')
+
+            # 3. 验证每笔回购是否为注销型
             years_updated = 0
+            cancellation_count = 0
+
             for _, row in buyback_df.iterrows():
                 report_date = row['REPORT_DATE']
                 amount = row['AMOUNT']
@@ -885,24 +905,53 @@ def import_hk_buyback_data():
                 else:
                     year = int(str(report_date)[:4])
 
-                # 回购金额取绝对值（现金流出为负数）
-                buyback_amount = abs(to_python_type(amount))
+                # 验证股本是否减少（注销型回购）
+                # 获取当年年末和前一年年末的股本（按日期降序取最新）
+                current_year_capital = share_capital_df[
+                    share_capital_df['REPORT_DATE'].astype(str).str.startswith(str(year))
+                ].sort_values('REPORT_DATE', ascending=False)
 
-                # 更新到 financial_statements 表
-                update_sql = """
-                    UPDATE financial_statements
-                    SET buyback_amount = %s,
-                        updated_at = CURRENT_TIMESTAMP
-                    WHERE stock_code = %s AND report_year = %s
-                """
-                cur.execute(update_sql, (buyback_amount, code, year))
+                prev_year_capital = share_capital_df[
+                    share_capital_df['REPORT_DATE'].astype(str).str.startswith(str(year - 1))
+                ].sort_values('REPORT_DATE', ascending=False)
 
-                if cur.rowcount > 0:
-                    years_updated += 1
+                if len(current_year_capital) > 0 and len(prev_year_capital) > 0:
+                    current_capital = to_python_type(current_year_capital.iloc[0]['AMOUNT'])
+                    prev_capital = to_python_type(prev_year_capital.iloc[0]['AMOUNT'])
+
+                    # 检查股本是否减少（带容差和最小减少量验证）
+                    TOLERANCE = 0.001  # 0.1%容差
+                    MIN_DECREASE_RATIO = 0.001  # 至少减少0.1%才认为是注销型回购
+
+                    if current_capital and prev_capital and prev_capital > 0:
+                        decrease_ratio = (prev_capital - current_capital) / prev_capital
+
+                        # 股本减少且超过最小阈值
+                        if decrease_ratio > MIN_DECREASE_RATIO and decrease_ratio > TOLERANCE:
+                            # 确认为注销型回购
+                            cancellation_count += 1
+                            buyback_amount = abs(to_python_type(amount))
+
+                            # 更新到 financial_statements 表
+                            update_sql = """
+                                UPDATE financial_statements
+                                SET buyback_amount = %s,
+                                    updated_at = CURRENT_TIMESTAMP
+                                WHERE stock_code = %s AND report_year = %s
+                            """
+                            cur.execute(update_sql, (buyback_amount, code, year))
+
+                            if cur.rowcount > 0:
+                                years_updated += 1
+                        # else: 股本减少不足，可能是库存股回购或误差，不记录
 
             conn.commit()
-            updated += 1
-            print(f"✓ 更新 {years_updated} 年回购数据")
+
+            if years_updated > 0:
+                updated += 1
+                print(f"✓ 确认 {cancellation_count} 次注销型回购，更新 {years_updated} 年数据")
+            else:
+                print("无注销型回购")
 
             time.sleep(0.5)  # 避免请求过快
 
@@ -913,7 +962,7 @@ def import_hk_buyback_data():
     cur.close()
     conn.close()
 
-    print(f"✅ 更新 {updated} 只港股的回购数据")
+    print(f"✅ 更新 {updated} 只港股的注销型回购数据")
 
 
 def import_a_stock_buyback_data():

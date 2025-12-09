@@ -6,6 +6,28 @@ const { sequelize } = require('../config/database');
 const { QueryTypes } = require('sequelize');
 
 /**
+ * 获取支付率 - 直接从数据库的calculated_indicators表读取
+ * 数据在calculate_indicators.py脚本中已经计算并存储
+ *
+ * @param {object} detail - 股票详情对象（包含payout_ratio字段）
+ * @returns {number} 支付率（0-1之间）
+ */
+function getPayoutRatio(detail) {
+  // 从calculated_indicators表中读取预先计算好的支付率
+  // 该值在数据导入时已通过Python脚本计算：
+  // - A股：优先使用同花顺官方数据（最近3年平均）
+  // - 港股：从历史数据计算
+  // - 无分红：返回0
+
+  if (detail && detail.payout_ratio != null && detail.payout_ratio > 0) {
+    return parseFloat(detail.payout_ratio);
+  }
+
+  // 如果没有数据，返回0（不使用默认值）
+  return 0;
+}
+
+/**
  * 获取股票基础信息和最新指标
  */
 async function getStockDetail(stockCode) {
@@ -188,10 +210,14 @@ function formatDetailResponse(detail, profitTrend, dividendHistory) {
     ? parseFloat(profitTrend[profitTrend.length - 1].buyback_amount) / 100000000
     : 0;
 
+  // 从数据库获取预先计算好的支付率
+  // 该值在calculate_indicators.py中已经计算并保存
+  const smartPayoutRatio = getPayoutRatio(detail);
+
   // 计算默认可接受价格（自动使用回购数据）
   const valuation = calculateAcceptablePrice(
     latestProfit,
-    detail.payout_ratio ? parseFloat(detail.payout_ratio) : 0.5,
+    smartPayoutRatio,
     totalShares,
     0.05,  // 默认5%目标股息率
     0.8,   // 默认0.8增长系数
@@ -231,7 +257,7 @@ function formatDetailResponse(detail, profitTrend, dividendHistory) {
       penetratingYield: detail.penetrating_yield ? parseFloat(detail.penetrating_yield) : null,
       dividendYield: detail.dividend_yield ? parseFloat(detail.dividend_yield) : null,
       dividendYieldAvg3y: detail.dividend_yield_avg_3y ? parseFloat(detail.dividend_yield_avg_3y) : null,
-      payoutRatio: detail.payout_ratio ? parseFloat(detail.payout_ratio) : null,
+      payoutRatio: smartPayoutRatio,  // 使用智能计算的支付率
       consecutiveDividendYears: detail.consecutive_dividend_years,
       roeAvg3y: detail.roe_avg_3y ? parseFloat(detail.roe_avg_3y) : null,
       debtRatio: detail.debt_ratio ? parseFloat(detail.debt_ratio) : null,

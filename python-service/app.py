@@ -193,6 +193,88 @@ def get_daily_quotes(stock_code):
     })
 
 
+# ==================== 股利支付率 ====================
+
+@app.route('/api/payout-ratio/<stock_code>', methods=['GET'])
+@handle_errors
+def get_payout_ratio(stock_code):
+    """
+    获取股利支付率（同花顺数据）
+    仅支持A股，返回最近3年的平均值
+    参数:
+        stock_code: 股票代码（如: 600519）
+    """
+    logger.info(f"Fetching payout ratio for stock: {stock_code}")
+
+    try:
+        # 获取同花顺分红情况
+        df = ak.stock_fhps_detail_ths(symbol=stock_code)
+
+        # 筛选年报数据（不包括中报）
+        annual = df[df['报告期'].str.contains('年报', na=False)].copy()
+
+        # 过滤掉无效数据（'--'表示无数据）
+        valid_annual = annual[annual['股利支付率'] != '--'].copy()
+
+        if len(valid_annual) == 0:
+            logger.info(f"No payout ratio data found for {stock_code}")
+            return jsonify({
+                'success': True,
+                'stock_code': stock_code,
+                'payout_ratio': 0,
+                'avg_3y': 0,
+                'historical': [],
+                'message': 'No dividend history'
+            })
+
+        # 提取最近3年的支付率
+        recent_3y = valid_annual.tail(3).copy()
+
+        # 解析百分比字符串为浮点数（如 "51.9%" -> 0.519）
+        def parse_percentage(value):
+            try:
+                if isinstance(value, str):
+                    return float(value.rstrip('%')) / 100
+                return float(value) / 100 if value > 1 else float(value)
+            except:
+                return 0
+
+        recent_3y['支付率_数值'] = recent_3y['股利支付率'].apply(parse_percentage)
+
+        # 计算3年平均值
+        avg_3y = recent_3y['支付率_数值'].mean()
+
+        # 构造历史数据
+        historical = []
+        for _, row in recent_3y.iterrows():
+            historical.append({
+                'year': row['报告期'],
+                'payout_ratio': float(row['支付率_数值']),
+                'dividend_plan': row.get('分红方案说明', '')
+            })
+
+        logger.info(f"Successfully calculated payout ratio for {stock_code}: {avg_3y:.4f}")
+
+        return jsonify({
+            'success': True,
+            'stock_code': stock_code,
+            'payout_ratio': float(avg_3y),  # 最近3年平均值（0-1之间）
+            'avg_3y': float(avg_3y),
+            'count': len(recent_3y),
+            'historical': historical
+        })
+
+    except Exception as e:
+        # 港股或其他错误
+        logger.warning(f"Cannot fetch payout ratio for {stock_code}: {str(e)}")
+        return jsonify({
+            'success': False,
+            'stock_code': stock_code,
+            'error': str(e),
+            'payout_ratio': None
+        }), 404
+
+
 # ==================== 批量获取 ====================
 
 @app.route('/api/batch/financial', methods=['POST'])

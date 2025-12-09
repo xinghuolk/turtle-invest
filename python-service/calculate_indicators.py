@@ -16,6 +16,8 @@ from datetime import datetime
 from decimal import Decimal
 from statistics import median
 import logging
+import akshare as ak
+from utils import parse_percentage, validate_payout_ratio
 
 # 配置日志
 logging.basicConfig(
@@ -142,6 +144,73 @@ def calculate_conservative_net_profit(net_profits, industry='default'):
 # ============================================================
 # 2. 有效支付率计算器 (EffectivePayoutRatioCalculator)
 # ============================================================
+def fetch_official_payout_ratio_from_tonghuashun(stock_code):
+    """
+    从同花顺获取官方股利支付率（仅A股）
+
+    Args:
+        stock_code: str, 股票代码（如: 600519）
+
+    Returns:
+        float or None: 最近3年平均支付率（0-1之间），失败返回None
+    """
+    import time
+
+    # 重试机制
+    max_retries = 3
+    retry_delay = 1.0
+
+    for attempt in range(max_retries):
+        try:
+            # 速率限制：每次调用间隔300ms
+            time.sleep(0.3)
+
+            # 获取同花顺分红情况
+            df = ak.stock_fhps_detail_ths(symbol=stock_code)
+
+            # 筛选年报数据（不包括中报）
+            annual = df[df['报告期'].str.contains('年报', na=False)].copy()
+
+            # 过滤掉无效数据（'--'表示无数据）
+            valid_annual = annual[annual['股利支付率'] != '--'].copy()
+
+            if len(valid_annual) == 0:
+                return None
+
+            # 提取最近3年的支付率
+            recent_3y = valid_annual.tail(3).copy()
+
+            recent_3y['支付率_数值'] = recent_3y['股利支付率'].apply(parse_percentage)
+
+            # 过滤None值
+            valid_ratios = recent_3y['支付率_数值'].dropna()
+
+            if len(valid_ratios) == 0:
+                return None
+
+            # 计算3年平均值
+            avg_3y = float(valid_ratios.mean())
+
+            # 数据合理性验证
+            if avg_3y < 0 or avg_3y > 2.0:
+                logger.warning(f"{stock_code}从同花顺获取的支付率异常: {avg_3y:.2%}")
+                return None
+
+            logger.info(f"从同花顺获取到{stock_code}的支付率: {avg_3y:.4f} (最近{len(valid_ratios)}年平均)")
+            return avg_3y
+
+        except Exception as e:
+            if attempt < max_retries - 1:
+                logger.warning(f"同花顺API调用失败 (尝试 {attempt+1}/{max_retries}): {e}")
+                time.sleep(retry_delay * (2 ** attempt))  # 指数退避
+                continue
+            else:
+                logger.debug(f"无法从同花顺获取{stock_code}的支付率: {e}")
+                return None
+
+    return None
+
+
 def calculate_effective_payout_ratio(dividend_records, n_cons, fcf, policy_ratio=None):
     """
     计算有效支付率 r_eff
@@ -185,10 +254,26 @@ def calculate_effective_payout_ratio(dividend_records, n_cons, fcf, policy_ratio
                 r_policy = historical_median * 0.8
                 source = '历史外推'
 
-        # 优先级3: 同业参考 (默认30%)
+        # 优先级3: 如果没有分红历史，返回0（不使用同业参考）
         if r_policy is None:
-            r_policy = 0.30
-            source = '同业参考'
+            # 检查是否有任何有效的分红记录
+            has_any_dividend = False
+            if dividend_records:
+                for r in dividend_records:
+                    cash_div = r.get('cash_dividend')
+                    payout = r.get('payout_ratio')
+                    if (cash_div and cash_div > 0) or (payout and payout > 0):
+                        has_any_dividend = True
+                        break
+
+            if has_any_dividend:
+                # 有分红但数据不足2年，使用30%同业参考
+                r_policy = 0.30
+                source = '同业参考'
+            else:
+                # 完全没有分红，返回0
+                r_policy = 0.0
+                source = '无分红历史'
 
     # 2. 计算FCF约束的上限
     r_fcf_limit = None
@@ -571,16 +656,25 @@ def calculate_penetrating_yield(stock_code):
     4. 计算现金健康度
     5. 计算穿透回报率 y_pen = (N_cons × r_eff) / 市值
     """
+    import re
+
+    # 验证股票代码格式
+    # A股：6位数字 + 可选的.SH/.SZ后缀
+    # 港股：5位数字（可能带前导0）+ 可选的.HK后缀
+    if not re.match(r'^[\dA-Z]{5,6}(\.?(SH|SZ|HK))?$', stock_code, re.IGNORECASE):
+        raise ValueError(f"Invalid stock code format: {stock_code}")
+
     conn = get_db_connection()
     cur = conn.cursor()
 
     # 获取股票基础信息
     cur.execute("""
-        SELECT stock_code, stock_name, industry_l1
+        SELECT stock_code, stock_name, industry_l1, market
         FROM stocks WHERE stock_code = %s
     """, (stock_code,))
     stock_info = cur.fetchone()
     industry = stock_info[2] if stock_info and stock_info[2] else 'default'
+    market = stock_info[3] if stock_info and stock_info[3] else None
 
     # 获取最新市值
     cur.execute("""
@@ -612,7 +706,8 @@ def calculate_penetrating_yield(stock_code):
                free_cash_flow, roe, revenue, total_assets, total_liabilities,
                asset_liability_ratio, current_ratio,
                cash_and_equivalents, short_term_debt, long_term_debt,
-               bonds_payable, current_portion_of_long_term_debt, interest_expense
+               bonds_payable, current_portion_of_long_term_debt, interest_expense,
+               buyback_amount
         FROM financial_statements
         WHERE stock_code = %s AND report_type = 'annual'
         ORDER BY report_year DESC
@@ -640,18 +735,88 @@ def calculate_penetrating_yield(stock_code):
             'long_term_debt': row[13],
             'bonds_payable': row[14],
             'current_portion_of_long_term_debt': row[15],
-            'interest_expense': row[16]
+            'interest_expense': row[16],
+            'buyback_amount': row[17]
         })
 
-    # 获取分红数据
+    # 获取分红数据（如果dividend_ratio为NULL，从cash_dividend计算）
     cur.execute("""
-        SELECT dividend_year, cash_dividend, dividend_ratio
-        FROM dividend_records
-        WHERE stock_code = %s
-        ORDER BY dividend_year DESC
+        SELECT
+            d.dividend_year,
+            d.cash_dividend,
+            d.dividend_ratio,
+            s.total_shares,
+            f.net_profit
+        FROM dividend_records d
+        JOIN stocks s ON d.stock_code = s.stock_code
+        LEFT JOIN financial_statements f ON d.stock_code = f.stock_code
+            AND d.dividend_year = f.report_year
+        WHERE d.stock_code = %s
+        ORDER BY d.dividend_year DESC
     """, (stock_code,))
     dividend_rows = cur.fetchall()
-    dividend_records = [{'year': r[0], 'cash_dividend': r[1], 'payout_ratio': r[2]} for r in dividend_rows]
+
+    # 合并同一年的多次分红（港股有中期+末期分红）
+    # 保存total_shares和net_profit用于重新计算支付率
+    yearly_dividends = {}
+
+    for r in dividend_rows:
+        year = r[0]
+        cash_div = r[1]
+        div_ratio = r[2]
+        total_shares = r[3]
+        net_profit = r[4]
+
+        # 转换Decimal类型为float
+        if net_profit is not None:
+            net_profit = float(net_profit)
+        if total_shares is not None:
+            total_shares = float(total_shares)
+
+        if year not in yearly_dividends:
+            yearly_dividends[year] = {
+                'year': year,
+                'cash_dividend': 0,
+                'total_shares': total_shares,  # 保存该年的总股本
+                'net_profit': net_profit,      # 保存该年的净利润
+                'has_official_ratio': False     # 是否有官方支付率
+            }
+
+        # 累加每股分红
+        if cash_div:
+            yearly_dividends[year]['cash_dividend'] += float(cash_div)
+
+        # 如果有官方支付率，优先使用（但只取一次）
+        if div_ratio is not None and div_ratio > 0 and not yearly_dividends[year]['has_official_ratio']:
+            yearly_dividends[year]['official_ratio'] = float(div_ratio)
+            yearly_dividends[year]['has_official_ratio'] = True
+
+    # 重新计算年度支付率
+    dividend_records = []
+    for year, data in yearly_dividends.items():
+        payout_ratio = None
+
+        # 优先使用官方支付率
+        if data.get('has_official_ratio'):
+            payout_ratio = data['official_ratio']
+        # 否则从累计分红计算
+        elif data['cash_dividend'] > 0 and data['total_shares'] and data['net_profit'] and data['net_profit'] > 0:
+            try:
+                total_dividend = data['cash_dividend'] * data['total_shares']
+                payout_ratio = float(total_dividend / data['net_profit'])
+
+                # 数据合理性验证
+                if payout_ratio > 2.0:
+                    logger.warning(f"{stock_code} {year}年支付率异常高: {payout_ratio:.2%}")
+            except (ZeroDivisionError, TypeError, ValueError) as e:
+                logger.debug(f"无法计算{stock_code} {year}年支付率: {e}")
+                payout_ratio = None
+
+        dividend_records.append({
+            'year': year,
+            'cash_dividend': data['cash_dividend'],
+            'payout_ratio': payout_ratio
+        })
 
     cur.close()
     conn.close()
@@ -680,12 +845,33 @@ def calculate_penetrating_yield(stock_code):
     fcf = float(financials[0].get('free_cash_flow')) if financials and financials[0].get('free_cash_flow') else None
     n_cons = n_cons_result['n_cons'] if n_cons_result else None
 
-    r_eff_result = calculate_effective_payout_ratio(dividend_records, n_cons, fcf)
+    # 优先：A股从同花顺获取官方支付率（最准确）
+    official_ratio = None
+    if market in ['SH', 'SZ']:  # A股
+        # 去掉后缀（如 '600519.SH' -> '600519'）
+        pure_code = stock_code.split('.')[0]
+        official_ratio = fetch_official_payout_ratio_from_tonghuashun(pure_code)
 
-    if r_eff_result:
-        result['r_eff'] = r_eff_result['r_eff']
-        result['r_eff_source'] = r_eff_result['source']
-        result['payout_ratio'] = r_eff_result['r_eff']
+    if official_ratio is not None and official_ratio > 0:
+        # 使用同花顺官方数据
+        result['r_eff'] = official_ratio
+        result['r_eff_source'] = '同花顺官方数据'
+        result['payout_ratio'] = official_ratio
+        logger.info(f"{stock_code} 使用同花顺官方支付率: {official_ratio:.4f}")
+    else:
+        # Fallback: 使用原有算法计算
+        r_eff_result = calculate_effective_payout_ratio(dividend_records, n_cons, fcf)
+        if r_eff_result:
+            result['r_eff'] = r_eff_result['r_eff']
+            result['r_eff_source'] = r_eff_result['source']
+            result['payout_ratio'] = r_eff_result['r_eff']
+            logger.info(f"{stock_code} 使用计算支付率: {r_eff_result['r_eff']:.4f} (来源: {r_eff_result['source']})")
+
+    # 保持向后兼容：仍然使用r_eff_result处理后续逻辑
+    if official_ratio:
+        r_eff_result = {'r_eff': official_ratio, 'source': '同花顺官方数据'}
+    elif not result.get('r_eff'):
+        r_eff_result = None
 
     # 3. 计算预期分红和现金健康度
     expected_dividend = None
@@ -732,14 +918,27 @@ def calculate_penetrating_yield(stock_code):
         result['cash_health_flag'] = cash_health['health_flag']
 
     # 4. 计算穿透回报率
+    # 初始化默认值
+    result['buyback_yield'] = 0
+
+    # 获取最新年度的回购金额
+    buyback_amount = None
+    if financials and financials[0].get('buyback_amount'):
+        buyback_amount = float(financials[0]['buyback_amount'])
+
     # 分红收益率 y_div = (N_cons × r_eff) / M
     if n_cons and r_eff_result and market_cap and float(market_cap) > 0:
         dividend_income = float(n_cons) * float(r_eff_result['r_eff'])
         result['dividend_yield'] = (dividend_income / float(market_cap)) * 100
 
-        # 穿透回报率 (MVP阶段不计入回购)
-        result['penetrating_yield'] = result['dividend_yield']
-        result['buyback_yield'] = 0
+        # 回购收益率 y_buyback = buyback_amount / M
+        buyback_income = buyback_amount if buyback_amount else 0
+        result['buyback_yield'] = (buyback_income / float(market_cap)) * 100 if buyback_income > 0 else 0
+
+        # 穿透回报率 = 分红收益率 + 回购收益率
+        result['penetrating_yield'] = result['dividend_yield'] + result['buyback_yield']
+
+        logger.info(f"{stock_code} 穿透回报率: {result['penetrating_yield']:.2f}% = 分红 {result['dividend_yield']:.2f}% + 回购 {result['buyback_yield']:.2f}%")
 
     # 5. 计算其他指标
     # 3年平均净利润
@@ -784,7 +983,7 @@ def save_indicators(indicators, health_scores, health_flags):
             stock_code, calc_date,
             penetrating_yield, owner_earnings,
             net_profit_avg_3y,
-            dividend_yield, dividend_yield_avg_3y, consecutive_dividend_years,
+            dividend_yield, buyback_yield, dividend_yield_avg_3y, consecutive_dividend_years,
             payout_ratio, payout_ratio_avg_3y,
             roe_avg_3y, profit_quality, debt_ratio, fcf_yield,
             health_score_profitability, health_score_solvency, health_score_growth,
@@ -795,7 +994,7 @@ def save_indicators(indicators, health_scores, health_flags):
             %(stock_code)s, %(calc_date)s,
             %(penetrating_yield)s, %(owner_earnings)s,
             %(net_profit_avg_3y)s,
-            %(dividend_yield)s, %(dividend_yield_avg_3y)s, %(consecutive_dividend_years)s,
+            %(dividend_yield)s, %(buyback_yield)s, %(dividend_yield_avg_3y)s, %(consecutive_dividend_years)s,
             %(payout_ratio)s, %(payout_ratio_avg_3y)s,
             %(roe_avg_3y)s, %(profit_quality)s, %(debt_ratio)s, %(fcf_yield)s,
             %(health_score_profitability)s, %(health_score_solvency)s, %(health_score_growth)s,
@@ -807,6 +1006,7 @@ def save_indicators(indicators, health_scores, health_flags):
             penetrating_yield = EXCLUDED.penetrating_yield,
             owner_earnings = EXCLUDED.owner_earnings,
             dividend_yield = EXCLUDED.dividend_yield,
+            buyback_yield = EXCLUDED.buyback_yield,
             payout_ratio = EXCLUDED.payout_ratio,
             roe_avg_3y = EXCLUDED.roe_avg_3y,
             profit_quality = EXCLUDED.profit_quality,
