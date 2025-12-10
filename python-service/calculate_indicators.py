@@ -216,7 +216,7 @@ def calculate_effective_payout_ratio(dividend_records, n_cons, fcf, policy_ratio
     计算有效支付率 r_eff
 
     算法:
-    - 优先级: 公告下限 > 历史中位×0.8 > 同业参考(30%)
+    - 优先级: 公告下限 > 历史中位×0.8 > 已有数据平均×0.8 > 0%
     - 资金约束: r_eff = min(r_policy, FCF/N_cons)
 
     Args:
@@ -254,24 +254,23 @@ def calculate_effective_payout_ratio(dividend_records, n_cons, fcf, policy_ratio
                 r_policy = historical_median * 0.8
                 source = '历史外推'
 
-        # 优先级3: 如果没有分红历史，返回0（不使用同业参考）
+        # 优先级3: 如果没有分红历史，返回0（不使用假设值）
         if r_policy is None:
-            # 检查是否有任何有效的分红记录
-            has_any_dividend = False
+            # 检查是否有任何有效的分红记录（即使只有1年）
+            valid_payouts = []
             if dividend_records:
                 for r in dividend_records:
-                    cash_div = r.get('cash_dividend')
                     payout = r.get('payout_ratio')
-                    if (cash_div and cash_div > 0) or (payout and payout > 0):
-                        has_any_dividend = True
-                        break
+                    if payout and payout > 0:
+                        valid_payouts.append(payout)
 
-            if has_any_dividend:
-                # 有分红但数据不足2年，使用30%同业参考
-                r_policy = 0.30
-                source = '同业参考'
+            if valid_payouts:
+                # 有分红但数据不足2年，使用已有数据平均值×0.8
+                avg_payout = sum(valid_payouts) / len(valid_payouts)
+                r_policy = avg_payout * 0.8
+                source = f'历史平均({len(valid_payouts)}年)'
             else:
-                # 完全没有分红，返回0
+                # 完全没有有效支付率数据，返回0
                 r_policy = 0.0
                 source = '无分红历史'
 

@@ -728,7 +728,8 @@ def import_hk_dividend(code, name):
                 scheme = row.get('分红方案', '')
                 cash_dividend = None
                 if scheme and '每股派' in str(scheme):
-                    match = re.search(r'每股派[港币人民币]*(\d+\.?\d*)', str(scheme))
+                    # 支持美元、港币、人民币三种币种
+                    match = re.search(r'每股派(?:美元|港币|人民币)?(\d+\.?\d*)', str(scheme))
                     if match:
                         cash_dividend = float(match.group(1))
 
@@ -931,108 +932,222 @@ def import_hk_buyback_data():
     print(f"✅ 更新 {updated} 只港股的回购数据")
 
 
-def import_a_stock_buyback_data():
-    """导入A股回购数据（从股本结构变动获取历史回购记录）
+def calculate_cancellation_ratio(code):
+    """计算股票的回购注销比例
 
-    数据来源: stock_zh_a_gbjg_em (股本结构)
-    计算方法: 回购股数 = 上期总股本 - 本期总股本
-              回购金额 = 回购股数 × 当日股价
+    通过对比回购公告股数和股本实际减少量来估算注销比例
+
+    Args:
+        code: 股票代码（6位）
+
+    Returns:
+        float: 注销比例（0-1），None表示无法计算
     """
-    print("\n=== 获取A股回购数据 ===")
+    market = 'SH' if code.startswith('6') else 'SZ'
+    symbol = f'{code}.{market}'
+
+    try:
+        # 1. 获取回购公告的总回购股数
+        df_repurchase = ak.stock_repurchase_em()
+        completed = df_repurchase[
+            (df_repurchase['股票代码'] == code) &
+            (df_repurchase['实施进度'].isin(['完成实施', '实施中']))
+        ]
+
+        if len(completed) == 0:
+            return None
+
+        total_announced_shares = completed['已回购股份数量'].sum()
+        if pd.isna(total_announced_shares) or total_announced_shares <= 0:
+            return None
+
+        # 2. 获取股本结构变动数据（优先东财，更新及时）
+        cancellation_shares = 0
+
+        try:
+            df_em = ak.stock_zh_a_gbjg_em(symbol=symbol)
+            if df_em is not None and len(df_em) > 0:
+                buyback_records = df_em[df_em['变动原因'].str.contains('回购', na=False)]
+                for idx in buyback_records.index:
+                    if idx + 1 < len(df_em):
+                        current = df_em.loc[idx, '总股本']
+                        prev = df_em.iloc[idx + 1]['总股本']
+                        change = prev - current  # 正值=股本减少=注销
+                        if change > 0:
+                            cancellation_shares += change
+        except Exception:
+            pass
+
+        # 3. 如果东财没数据，尝试巨潮
+        if cancellation_shares == 0:
+            try:
+                df_cninfo = ak.stock_share_change_cninfo(symbol=code)
+                if df_cninfo is not None and len(df_cninfo) > 0:
+                    df_cninfo = df_cninfo.sort_values('变动日期').reset_index(drop=True)
+
+                    # 计算每条记录的变动
+                    for i in range(1, len(df_cninfo)):
+                        df_cninfo.loc[df_cninfo.index[i], '变动'] = (
+                            df_cninfo.iloc[i]['总股本'] - df_cninfo.iloc[i-1]['总股本']
+                        )
+
+                    # 含回购记录的股本净减少
+                    buyback_mask = df_cninfo['变动原因'].str.contains('回购', na=False)
+                    buyback_change = df_cninfo.loc[buyback_mask, '变动'].sum() if '变动' in df_cninfo.columns else 0
+
+                    if buyback_change < 0:
+                        cancellation_shares = abs(buyback_change) * 1e4  # 巨潮单位是万股
+            except Exception:
+                pass
+
+        # 4. 计算注销比例
+        if cancellation_shares > 0:
+            ratio = cancellation_shares / total_announced_shares
+            return min(ratio, 1.0)  # 上限100%
+
+        return 0.0
+
+    except Exception as e:
+        print(f"    计算 {code} 注销比例失败: {e}")
+        return None
+
+
+def import_a_stock_buyback_data():
+    """导入A股回购数据（综合回购公告+股本变动，只统计注销型）
+
+    算法:
+    1. 从回购公告API获取准确的回购金额和股数
+    2. 从股本结构API计算实际股本减少量
+    3. 注销比例 = 股本减少 / 公告回购股数
+    4. 注销型回购金额 = 公告金额 × 注销比例
+
+    数据源:
+    - stock_repurchase_em(): 回购公告（金额准确）
+    - stock_zh_a_gbjg_em(): 股本结构变动（验证注销）
+    """
+    print("\n=== 获取A股回购数据（注销型）===")
 
     conn = get_db_connection()
     cur = conn.cursor()
 
-    updated = 0
+    # 获取全市场回购公告数据
+    print("  获取回购公告数据...", end=' ')
+    try:
+        df_repurchase = ak.stock_repurchase_em()
+        print(f"共 {len(df_repurchase)} 条记录")
+    except Exception as e:
+        print(f"✗ 获取失败: {e}")
+        cur.close()
+        conn.close()
+        return
 
-    for code, info in A_STOCKS.items():
-        try:
-            # 构造股票代码格式
-            market = 'SH' if code.startswith('6') else 'SZ'
-            symbol = f"{code}.{market}"
+    # 获取样本股票代码列表
+    sample_codes = set(A_STOCKS.keys())
 
-            print(f"  获取 {code} {info['name']} 股本结构...", end=' ')
+    # 筛选样本股票的回购记录
+    df_sample = df_repurchase[df_repurchase['股票代码'].isin(sample_codes)].copy()
+    print(f"  样本股票回购记录: {len(df_sample)} 条")
 
-            # 获取股本结构数据
-            df = ak.stock_zh_a_gbjg_em(symbol=symbol)
+    if len(df_sample) == 0:
+        print("✅ 无回购记录")
+        cur.close()
+        conn.close()
+        return
 
-            if df is None or len(df) == 0:
-                print("无数据")
-                continue
+    # 先清空现有回购数据，避免重复累加
+    cur.execute("""
+        UPDATE financial_statements
+        SET buyback_amount = NULL
+        WHERE stock_code IN %s
+    """, (tuple(sample_codes),))
+    conn.commit()
 
-            # 筛选回购记录
-            buyback_records = df[df['变动原因'].str.contains('回购', na=False)]
+    # 计算每只股票的注销比例
+    print("  计算各股票注销比例...")
+    cancellation_ratios = {}
+    for code in df_sample['股票代码'].unique():
+        ratio = calculate_cancellation_ratio(code)
+        if ratio is not None:
+            cancellation_ratios[code] = ratio
+            stock_name = A_STOCKS.get(code, {}).get('name', code)
+            print(f"    {code} {stock_name}: 注销比例 {ratio*100:.1f}%")
+        time.sleep(0.3)  # 避免请求过快
 
-            if len(buyback_records) == 0:
-                print("无回购记录")
-                continue
+    updated_stocks = set()
+    current_year = datetime.now().year
 
-            years_updated = 0
-            for idx in buyback_records.index:
-                row = df.loc[idx]
-                date_str = str(row['变更日期'])
-                current_shares = row['总股本']
+    # 处理每条回购记录
+    for _, row in df_sample.iterrows():
+        code = row['股票代码']
+        status = row['实施进度']
 
-                # 找到上一条记录计算回购股数
-                prev_idx = idx + 1
-                if prev_idx >= len(df):
-                    continue
-
-                prev_shares = to_python_type(df.iloc[prev_idx]['总股本'])
-                current_shares = to_python_type(current_shares)
-                buyback_shares = prev_shares - current_shares
-
-                if buyback_shares is None or buyback_shares <= 0:
-                    continue
-
-                # 提取年份
-                year = int(date_str[:4])
-
-                # 从数据库获取当日或最近的股价
-                cur.execute("""
-                    SELECT close_price FROM daily_quotes
-                    WHERE stock_code = %s AND trade_date <= %s
-                    ORDER BY trade_date DESC LIMIT 1
-                """, (code, date_str))
-
-                price_row = cur.fetchone()
-                if price_row and price_row[0]:
-                    price = float(price_row[0])
-                    buyback_amount = buyback_shares * price
-                else:
-                    # 如果没有股价数据，使用估算（假设每股30元）
-                    buyback_amount = buyback_shares * 30
-
-                # 更新到 financial_statements 表
-                update_sql = """
-                    UPDATE financial_statements
-                    SET buyback_amount = COALESCE(buyback_amount, 0) + %s,
-                        updated_at = CURRENT_TIMESTAMP
-                    WHERE stock_code = %s AND report_year = %s
-                """
-                cur.execute(update_sql, (buyback_amount, code, year))
-
-                if cur.rowcount > 0:
-                    years_updated += 1
-
-            conn.commit()
-
-            if years_updated > 0:
-                updated += 1
-                print(f"✓ 更新 {years_updated} 年回购数据")
-            else:
-                print("无匹配财务年份")
-
-            time.sleep(0.5)  # 避免请求过快
-
-        except Exception as e:
-            print(f"✗ 失败: {e}")
+        # 跳过停止/否决的记录
+        if status in ['停止实施', '股东大会否决']:
             continue
 
+        # 获取注销比例
+        cancellation_ratio = cancellation_ratios.get(code)
+        if cancellation_ratio is None or cancellation_ratio == 0:
+            # 无法计算注销比例或注销比例为0，跳过
+            continue
+
+        # 确定回购金额
+        announced_amount = None
+
+        if status in ['完成实施', '实施中']:
+            # 已完成或进行中：优先使用"已回购金额"，否则用"计划回购金额区间-下限"
+            amount = row.get('已回购金额')
+            if pd.notna(amount) and amount > 0:
+                announced_amount = float(amount)
+            else:
+                # 很多记录没有"已回购金额"，使用计划金额作为替代
+                amount = row.get('计划回购金额区间-下限')
+                if pd.notna(amount) and amount > 0:
+                    announced_amount = float(amount)
+        elif status in ['股东大会通过', '董事会预案']:
+            # 计划中：使用"计划回购金额区间-下限"（保守估算）
+            amount = row.get('计划回购金额区间-下限')
+            if pd.notna(amount) and amount > 0:
+                announced_amount = float(amount)
+
+        if announced_amount is None or announced_amount <= 0:
+            continue
+
+        # 计算注销型回购金额（确保转换为Python原生float类型）
+        buyback_amount = float(announced_amount * cancellation_ratio)
+
+        # 确定年份
+        if status in ['完成实施', '实施中']:
+            date_str = str(row.get('最新公告日期', ''))
+            if date_str and len(date_str) >= 4:
+                year = int(date_str[:4])
+            else:
+                year = current_year
+        else:
+            # 计划中的回购归属到当前年度
+            year = current_year
+
+        # 更新到 financial_statements 表
+        update_sql = """
+            UPDATE financial_statements
+            SET buyback_amount = COALESCE(buyback_amount, 0) + %s,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE stock_code = %s AND report_year = %s
+        """
+        cur.execute(update_sql, (buyback_amount, code, year))
+
+        if cur.rowcount > 0:
+            updated_stocks.add(code)
+            stock_name = A_STOCKS.get(code, {}).get('name', code)
+            print(f"  {code} {stock_name}: {status}, {year}年, "
+                  f"公告{announced_amount/1e8:.2f}亿 × {cancellation_ratio*100:.0f}% = "
+                  f"注销{buyback_amount/1e8:.2f}亿元")
+
+    conn.commit()
     cur.close()
     conn.close()
 
-    print(f"✅ 更新 {updated} 只A股的回购数据")
+    print(f"✅ 更新 {len(updated_stocks)} 只A股的注销型回购数据")
 
 
 def update_sync_status(sync_type, status, records=0, error=None):
