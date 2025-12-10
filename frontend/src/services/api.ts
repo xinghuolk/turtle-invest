@@ -85,6 +85,27 @@ export const stockApi = {
   }) {
     return apiClient.post(`/analysis/${stockCode}/backtest`, params)
   },
+
+  // 搜索股票（用于导入）
+  searchStock(query: string, market: string = 'ALL') {
+    return apiClient.get('/import/search', { params: { q: query, market } })
+  },
+
+  // 导入单只股票
+  importStock(params: {
+    stock_code: string
+    stock_name?: string
+    market?: string
+    industry_l1?: string
+    industry_l2?: string
+  }) {
+    return apiClient.post('/import/stock', params)
+  },
+
+  // 检查股票导入状态
+  checkImportStatus(stockCode: string) {
+    return apiClient.get(`/import/status/${stockCode}`)
+  },
 }
 
 export default apiClient

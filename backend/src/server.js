@@ -7,6 +7,7 @@ const { AppError } = require('./utils/errors');
 const healthRoutes = require('./routes/health');
 const screenRoutes = require('./routes/screen');
 const analysisRoutes = require('./routes/analysis');
+const importRoutes = require('./routes/import');
 
 require('dotenv').config();
 
@@ -24,6 +25,7 @@ app.use('/api', generalLimiter);
 app.use('/api', healthRoutes);
 app.use('/api', screenRoutes);
 app.use('/api', analysisRoutes);
+app.use('/api', importRoutes);
 
 // 404处理
 app.use((req, res) => {

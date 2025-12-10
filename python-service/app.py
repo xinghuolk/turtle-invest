@@ -317,6 +317,236 @@ def batch_get_financial():
     })
 
 
+# ==================== 股票导入接口 ====================
+
+@app.route('/api/import/stock', methods=['POST'])
+@handle_errors
+def import_single_stock():
+    """
+    导入单只股票的所有数据
+    请求体:
+        {
+            "stock_code": "600519",
+            "stock_name": "贵州茅台",  // 可选，如果不提供会自动查询
+            "market": "SH",  // 可选: SH/SZ/HK，如果不提供会自动判断
+            "industry_l1": "食品饮料",  // 可选
+            "industry_l2": "白酒"  // 可选
+        }
+    """
+    from data_import import (
+        get_db_connection,
+        import_daily_quotes,
+        import_financial_statements,
+        import_dividend_records,
+        import_hk_daily_quotes,
+        import_hk_financial,
+        import_hk_dividend
+    )
+    from calculate_indicators import calculate_penetrating_yield, calculate_health_score, generate_health_flags, save_indicators
+    from psycopg2.extras import execute_values
+
+    req_data = request.get_json()
+    stock_code = req_data.get('stock_code', '').strip()
+    stock_name = req_data.get('stock_name', '').strip()
+    market = req_data.get('market', '').upper()
+    industry_l1 = req_data.get('industry_l1', '')
+    industry_l2 = req_data.get('industry_l2', '')
+
+    if not stock_code:
+        return jsonify({'success': False, 'error': '股票代码不能为空'}), 400
+
+    logger.info(f"开始导入股票: {stock_code} {stock_name}")
+
+    result = {
+        'stock_code': stock_code,
+        'steps': [],
+        'success': True
+    }
+
+    try:
+        # 1. 自动判断市场
+        if not market:
+            if stock_code.startswith('6'):
+                market = 'SH'
+            elif stock_code.startswith('0') or stock_code.startswith('3'):
+                market = 'SZ'
+            elif len(stock_code) == 5 and stock_code.isdigit():
+                market = 'HK'
+            else:
+                market = 'SH'  # 默认
+
+        is_hk = market == 'HK'
+
+        # 2. 如果没有提供名称，尝试自动获取
+        if not stock_name:
+            try:
+                if is_hk:
+                    # 港股暂不自动查询名称
+                    stock_name = f'港股{stock_code}'
+                else:
+                    df = ak.stock_info_a_code_name()
+                    match = df[df['code'] == stock_code]
+                    if len(match) > 0:
+                        stock_name = match.iloc[0]['name']
+                    else:
+                        stock_name = f'股票{stock_code}'
+            except:
+                stock_name = f'股票{stock_code}'
+
+        result['stock_name'] = stock_name
+        result['market'] = market
+
+        # 3. 导入股票基础信息
+        conn = get_db_connection()
+        cur = conn.cursor()
+
+        insert_sql = """
+            INSERT INTO stocks (stock_code, stock_name, market, industry_l1, industry_l2, status)
+            VALUES (%s, %s, %s, %s, %s, 'active')
+            ON CONFLICT (stock_code) DO UPDATE SET
+                stock_name = EXCLUDED.stock_name,
+                industry_l1 = COALESCE(EXCLUDED.industry_l1, stocks.industry_l1),
+                industry_l2 = COALESCE(EXCLUDED.industry_l2, stocks.industry_l2),
+                updated_at = CURRENT_TIMESTAMP
+        """
+        cur.execute(insert_sql, (stock_code, stock_name, market, industry_l1 or None, industry_l2 or None))
+        conn.commit()
+        cur.close()
+        conn.close()
+
+        result['steps'].append({'step': '基础信息', 'status': 'success'})
+        logger.info(f"✅ 导入基础信息: {stock_code} {stock_name}")
+
+        # 4. 根据市场类型导入数据
+        if is_hk:
+            # 港股数据导入
+            quotes_count = import_hk_daily_quotes(stock_code, stock_name, years=3)
+            result['steps'].append({'step': '行情数据', 'status': 'success', 'count': quotes_count})
+
+            financial_count = import_hk_financial(stock_code, stock_name)
+            result['steps'].append({'step': '财务数据', 'status': 'success', 'count': financial_count})
+
+            dividend_count = import_hk_dividend(stock_code, stock_name)
+            result['steps'].append({'step': '分红数据', 'status': 'success', 'count': dividend_count})
+        else:
+            # A股数据导入
+            quotes_count = import_daily_quotes(stock_code, stock_name, years=3)
+            result['steps'].append({'step': '行情数据', 'status': 'success', 'count': quotes_count})
+
+            financial_count = import_financial_statements(stock_code, stock_name)
+            result['steps'].append({'step': '财务数据', 'status': 'success', 'count': financial_count})
+
+            dividend_count = import_dividend_records(stock_code, stock_name)
+            result['steps'].append({'step': '分红数据', 'status': 'success', 'count': dividend_count})
+
+        # 5. 计算指标
+        try:
+            calc_result = calculate_penetrating_yield(stock_code)
+            if calc_result:
+                indicators, financials, cash_health = calc_result
+                if indicators:
+                    health_scores = calculate_health_score(indicators, financials)
+                    health_flags = generate_health_flags(indicators, cash_health)
+                    save_indicators(indicators, health_scores, health_flags)
+                    result['steps'].append({'step': '指标计算', 'status': 'success'})
+                    result['indicators'] = {
+                        'penetrating_yield': indicators.get('penetrating_yield'),
+                        'dividend_yield': indicators.get('dividend_yield'),
+                        'payout_ratio': indicators.get('payout_ratio'),
+                        'health_score': health_scores.get('health_score_total')
+                    }
+                    logger.info(f"✅ 计算指标完成: 穿透率={indicators.get('penetrating_yield', 'N/A')}")
+                else:
+                    result['steps'].append({'step': '指标计算', 'status': 'skipped', 'message': '数据不足'})
+            else:
+                result['steps'].append({'step': '指标计算', 'status': 'skipped', 'message': '无数据'})
+        except Exception as e:
+            logger.warning(f"指标计算失败: {e}")
+            result['steps'].append({'step': '指标计算', 'status': 'failed', 'error': str(e)})
+
+        # 6. 刷新物化视图
+        try:
+            conn = get_db_connection()
+            cur = conn.cursor()
+            cur.execute("REFRESH MATERIALIZED VIEW latest_indicators_view")
+            conn.commit()
+            cur.close()
+            conn.close()
+            result['steps'].append({'step': '刷新视图', 'status': 'success'})
+        except Exception as e:
+            logger.warning(f"刷新物化视图失败: {e}")
+            result['steps'].append({'step': '刷新视图', 'status': 'failed', 'error': str(e)})
+
+        logger.info(f"✅ 股票导入完成: {stock_code} {stock_name}")
+        return jsonify(result)
+
+    except Exception as e:
+        logger.error(f"股票导入失败: {e}")
+        result['success'] = False
+        result['error'] = str(e)
+        return jsonify(result), 500
+
+
+@app.route('/api/search/stock', methods=['GET'])
+@handle_errors
+def search_stock():
+    """
+    搜索股票（根据代码或名称）
+    参数:
+        q: 搜索关键词（代码或名称）
+        market: 市场筛选（可选: A/HK/ALL，默认ALL）
+    """
+    query = request.args.get('q', '').strip()
+    market = request.args.get('market', 'ALL').upper()
+
+    if not query or len(query) < 2:
+        return jsonify({'success': True, 'data': [], 'message': '请输入至少2个字符'})
+
+    logger.info(f"搜索股票: {query}, 市场: {market}")
+
+    results = []
+
+    try:
+        # 搜索A股
+        if market in ['A', 'ALL']:
+            df = ak.stock_info_a_code_name()
+            # 按代码或名称匹配
+            matches = df[(df['code'].str.contains(query, case=False, na=False)) |
+                        (df['name'].str.contains(query, case=False, na=False))]
+
+            for _, row in matches.head(20).iterrows():
+                code = row['code']
+                mkt = 'SH' if code.startswith('6') else 'SZ'
+                results.append({
+                    'stock_code': code,
+                    'stock_name': row['name'],
+                    'market': mkt,
+                    'display': f"{code} - {row['name']} ({mkt})"
+                })
+
+        # 港股搜索暂不支持（AKShare没有提供港股名称查询接口）
+        # 如果用户输入的是5位数字，提示可能是港股
+        if market in ['HK', 'ALL'] and len(query) == 5 and query.isdigit():
+            results.append({
+                'stock_code': query,
+                'stock_name': f'港股 {query}',
+                'market': 'HK',
+                'display': f"{query} - 港股 (HK)"
+            })
+
+        logger.info(f"搜索到 {len(results)} 只股票")
+        return jsonify({
+            'success': True,
+            'query': query,
+            'count': len(results),
+            'data': results[:30]  # 最多返回30条
+        })
+
+    except Exception as e:
+        logger.error(f"搜索失败: {e}")
+        return jsonify({'success': False, 'error': str(e)}), 500
+
+
 # ==================== 测试接口 ====================
 
 @app.route('/api/test/sample', methods=['GET'])

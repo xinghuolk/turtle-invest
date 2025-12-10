@@ -6,6 +6,87 @@ useHead({
   title: '股票筛选 - 龟龟投资',
 })
 
+// 导入相关状态
+const showImportModal = ref(false)
+const importSearchQuery = ref('')
+const importSearchResults = ref<any[]>([])
+const importSearching = ref(false)
+const selectedStock = ref<any>(null)
+const importing = ref(false)
+const importMessage = ref('')
+const importSuccess = ref(false)
+
+// 搜索股票
+async function searchStockForImport() {
+  if (!importSearchQuery.value.trim()) {
+    importSearchResults.value = []
+    return
+  }
+
+  importSearching.value = true
+  try {
+    const response = await stockApi.searchStock(importSearchQuery.value)
+    if (response.success) {
+      importSearchResults.value = response.data
+    }
+  } catch (error) {
+    console.error('搜索失败:', error)
+    importSearchResults.value = []
+  } finally {
+    importSearching.value = false
+  }
+}
+
+// 选择要导入的股票
+function selectStockForImport(stock: any) {
+  selectedStock.value = stock
+  importSearchResults.value = []
+  importSearchQuery.value = stock.display
+}
+
+// 执行导入
+async function doImportStock() {
+  if (!selectedStock.value) return
+
+  importing.value = true
+  importMessage.value = ''
+  importSuccess.value = false
+
+  try {
+    const response = await stockApi.importStock({
+      stock_code: selectedStock.value.stock_code,
+      stock_name: selectedStock.value.stock_name,
+      market: selectedStock.value.market,
+    })
+
+    if (response.success) {
+      importSuccess.value = true
+      importMessage.value = `成功导入 ${selectedStock.value.stock_name}，已导入数据：行情${response.data?.details?.quotes_count || 0}条、财务${response.data?.details?.financial_count || 0}条、分红${response.data?.details?.dividend_count || 0}条`
+      // 刷新列表
+      setTimeout(() => {
+        doSearch()
+        closeImportModal()
+      }, 2000)
+    } else {
+      importMessage.value = response.error?.message || '导入失败'
+    }
+  } catch (error: any) {
+    importMessage.value = error.response?.data?.error?.message || '导入失败: ' + error.message
+  } finally {
+    importing.value = false
+  }
+}
+
+// 关闭导入对话框
+function closeImportModal() {
+  showImportModal.value = false
+  importSearchQuery.value = ''
+  importSearchResults.value = []
+  selectedStock.value = null
+  importMessage.value = ''
+  importSuccess.value = false
+}
+
 // 筛选选项
 const markets = ref<string[]>([])
 const industries = ref<string[]>([])
@@ -169,6 +250,10 @@ onMounted(() => {
             <div class="is-flex is-justify-content-space-between is-align-items-center">
               <h3 class="title is-5 mb-0">股票筛选</h3>
               <div class="buttons">
+                <VButton color="success" @click="showImportModal = true">
+                  <span class="icon"><i class="fas fa-plus"></i></span>
+                  <span>导入股票</span>
+                </VButton>
                 <VButton color="info" outlined @click="resetFilters">重置</VButton>
                 <VButton color="primary" :loading="loading" @click="doSearch">筛选</VButton>
               </div>
@@ -404,6 +489,85 @@ onMounted(() => {
         </VCard>
       </div>
     </div>
+
+    <!-- 导入股票对话框 -->
+    <div class="modal" :class="{ 'is-active': showImportModal }">
+      <div class="modal-background" @click="closeImportModal"></div>
+      <div class="modal-card">
+        <header class="modal-card-head">
+          <p class="modal-card-title">导入股票</p>
+          <button class="delete" aria-label="close" @click="closeImportModal"></button>
+        </header>
+        <section class="modal-card-body">
+          <VField label="搜索股票（输入代码或名称）">
+            <VControl>
+              <input
+                v-model="importSearchQuery"
+                class="input"
+                type="text"
+                placeholder="例如：600519 或 茅台"
+                @input="searchStockForImport"
+              />
+            </VControl>
+          </VField>
+
+          <!-- 搜索结果列表 -->
+          <div v-if="importSearchResults.length > 0" class="search-results">
+            <div
+              v-for="stock in importSearchResults"
+              :key="stock.stock_code"
+              class="search-result-item"
+              @click="selectStockForImport(stock)"
+            >
+              <span class="tag is-small mr-2" :class="stock.market === 'HK' ? 'is-danger' : 'is-info'">
+                {{ stock.market }}
+              </span>
+              <span>{{ stock.stock_code }} - {{ stock.stock_name }}</span>
+            </div>
+          </div>
+
+          <!-- 已选择的股票 -->
+          <div v-if="selectedStock" class="selected-stock mt-4">
+            <div class="notification is-info is-light">
+              <p>
+                <strong>已选择：</strong>
+                {{ selectedStock.stock_code }} - {{ selectedStock.stock_name }}
+                <span class="tag ml-2" :class="selectedStock.market === 'HK' ? 'is-danger' : 'is-info'">
+                  {{ selectedStock.market }}
+                </span>
+              </p>
+            </div>
+          </div>
+
+          <!-- 导入结果消息 -->
+          <div v-if="importMessage" class="mt-4">
+            <div class="notification" :class="importSuccess ? 'is-success' : 'is-danger'">
+              {{ importMessage }}
+            </div>
+          </div>
+
+          <!-- 说明 -->
+          <div class="content mt-4">
+            <p class="has-text-grey is-size-7">
+              导入将从网络获取该股票的行情、财务报表、分红记录等数据，并计算各项指标。
+              <br/>A股数据包括近3年行情、5年财务数据；港股数据包括近3年行情和财务数据。
+              <br/>导入过程可能需要30秒到2分钟，请耐心等待。
+            </p>
+          </div>
+        </section>
+        <footer class="modal-card-foot">
+          <VButton
+            color="primary"
+            :loading="importing"
+            :disabled="!selectedStock || importing"
+            @click="doImportStock"
+          >
+            {{ importing ? '导入中...' : '开始导入' }}
+          </VButton>
+          <VButton @click="closeImportModal">取消</VButton>
+        </footer>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -446,5 +610,33 @@ onMounted(() => {
   to {
     transform: rotate(360deg);
   }
+}
+
+// 导入对话框样式
+.search-results {
+  max-height: 200px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  margin-top: 0.5rem;
+
+  .search-result-item {
+    padding: 0.75rem 1rem;
+    cursor: pointer;
+    transition: background-color 0.2s;
+
+    &:hover {
+      background-color: var(--widget-grey-dark-1);
+    }
+
+    &:not(:last-child) {
+      border-bottom: 1px solid var(--border);
+    }
+  }
+}
+
+.modal-card {
+  max-width: 500px;
+  width: 100%;
 }
 </style>
