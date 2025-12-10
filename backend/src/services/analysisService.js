@@ -4,6 +4,7 @@
  */
 const { sequelize } = require('../config/database');
 const { QueryTypes } = require('sequelize');
+const IndicatorCalculationService = require('./IndicatorCalculationService');
 
 /**
  * 获取支付率 - 直接从数据库的calculated_indicators表读取
@@ -651,11 +652,131 @@ async function sensitivityAnalysis(stockCode, targetYield = 0.05, baseGrowthFact
   };
 }
 
+/**
+ * 实时计算股票指标（不依赖预计算数据）
+ * @param {string} stockCode - 股票代码
+ * @returns {object|null} 实时计算结果
+ */
+async function calculateRealtimeIndicators(stockCode) {
+  return IndicatorCalculationService.calculateRealtime(stockCode);
+}
+
+/**
+ * 获取完整股票分析（支持实时计算模式）
+ * @param {string} stockCode - 股票代码
+ * @param {boolean} useRealtime - 是否使用实时计算
+ */
+async function getFullAnalysisWithRealtime(stockCode, useRealtime = false) {
+  if (useRealtime) {
+    // 实时计算模式
+    const realtimeResult = await calculateRealtimeIndicators(stockCode);
+    if (!realtimeResult) {
+      return null;
+    }
+
+    // 获取历史数据
+    const [profitTrend, dividendHistory] = await Promise.all([
+      getProfitTrend(stockCode),
+      getDividendHistory(stockCode)
+    ]);
+
+    // 格式化实时计算结果
+    return formatRealtimeResponse(realtimeResult, profitTrend, dividendHistory);
+  }
+
+  // 使用预计算数据（默认）
+  return getFullAnalysis(stockCode);
+}
+
+/**
+ * 格式化实时计算响应
+ */
+function formatRealtimeResponse(indicators, profitTrend, dividendHistory) {
+  // 获取基础股票信息
+  const totalShares = indicators.totalMarketCap && indicators.closePrice
+    ? indicators.totalMarketCap / indicators.closePrice / 100000000
+    : null;
+
+  return {
+    basicInfo: {
+      stockCode: indicators.stockCode,
+      stockName: null, // 需要从其他来源获取
+      market: null,
+      industryL1: null,
+      industryL2: null,
+      listDate: null
+    },
+    quote: {
+      closePrice: indicators.closePrice,
+      totalMarketCap: indicators.totalMarketCap,
+      totalShares,
+      peTtm: null,
+      pb: null,
+      quoteDate: null
+    },
+    coreIndicators: {
+      penetratingYield: indicators.penetratingYield,
+      dividendYield: indicators.dividendYield,
+      buybackYield: indicators.buybackYield,
+      payoutRatio: indicators.payoutRatio,
+      payoutRatioSource: indicators.payoutRatioSource,
+      consecutiveDividendYears: null,
+      roeAvg3y: indicators.roeAvg3y,
+      debtRatio: indicators.debtRatio,
+      profitQuality: indicators.profitQuality,
+      fcfYield: indicators.fcfYield,
+      revenueGrowth3y: null,
+      profitGrowth3y: null
+    },
+    healthScores: {
+      profitability: indicators.healthScoreProfitability,
+      solvency: indicators.healthScoreSolvency,
+      growth: indicators.healthScoreGrowth,
+      operation: indicators.healthScoreOperation,
+      cashflow: indicators.healthScoreCashflow,
+      total: indicators.healthScoreTotal
+    },
+    healthFlags: indicators.healthFlags || [],
+    cashHealth: {
+      rcf: indicators.rcf,
+      cashReserve: indicators.cashReserve,
+      covDiv: indicators.covDiv,
+      bufferMonths: indicators.bufferMonths,
+      flag: indicators.cashHealthFlag
+    },
+    valuation: null, // 实时模式暂不计算估值
+    historicalData: {
+      profitTrend: profitTrend.map(p => ({
+        year: p.report_year,
+        revenue: p.revenue ? parseFloat(p.revenue) : null,
+        netProfit: p.net_profit ? parseFloat(p.net_profit) : null,
+        operatingCashFlow: p.operating_cash_flow ? parseFloat(p.operating_cash_flow) : null,
+        freeCashFlow: p.free_cash_flow ? parseFloat(p.free_cash_flow) : null,
+        roe: p.roe ? parseFloat(p.roe) : null,
+        buybackAmount: p.buyback_amount ? parseFloat(p.buyback_amount) : null
+      })),
+      dividendHistory: dividendHistory.map(d => ({
+        year: d.dividend_year,
+        cashDividend: d.cash_dividend ? parseFloat(d.cash_dividend) : null,
+        stockDividend: d.stock_dividend ? parseFloat(d.stock_dividend) : null,
+        totalAmount: d.total_dividend_amount ? parseFloat(d.total_dividend_amount) : null,
+        dividendRatio: d.dividend_ratio ? parseFloat(d.dividend_ratio) : null,
+        exDividendDate: d.ex_dividend_date,
+        paymentDate: d.payment_date
+      }))
+    },
+    calcDate: indicators.calcDate,
+    calculationMode: 'realtime'
+  };
+}
+
 module.exports = {
   getStockDetail,
   getProfitTrend,
   getDividendHistory,
   getFullAnalysis,
+  getFullAnalysisWithRealtime,
+  calculateRealtimeIndicators,
   recalculateValuation,
   calculateAcceptablePrice,
   backtestValuation,
