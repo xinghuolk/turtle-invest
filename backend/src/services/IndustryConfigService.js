@@ -24,10 +24,16 @@ class IndustryConfigService {
     try {
       const cached = await redis.get(cacheKey);
       if (cached) {
-        return JSON.parse(cached);
+        try {
+          return JSON.parse(cached);
+        } catch (parseErr) {
+          console.error('JSON parse error for cache:', cacheKey, parseErr.message);
+          // 删除损坏的缓存
+          await redis.del(cacheKey).catch(() => {});
+        }
       }
     } catch (err) {
-      console.warn('Redis cache read error:', err.message);
+      console.error('Redis cache read error:', err.message);
     }
 
     // 从数据库查询映射关系
@@ -68,10 +74,15 @@ class IndustryConfigService {
     try {
       const cached = await redis.get(cacheKey);
       if (cached) {
-        return JSON.parse(cached);
+        try {
+          return JSON.parse(cached);
+        } catch (parseErr) {
+          console.error('JSON parse error for cache:', cacheKey, parseErr.message);
+          await redis.del(cacheKey).catch(() => {});
+        }
       }
     } catch (err) {
-      console.warn('Redis cache read error:', err.message);
+      console.error('Redis cache read error:', err.message);
     }
 
     // 从数据库查询
@@ -104,10 +115,15 @@ class IndustryConfigService {
     try {
       const cached = await redis.get(cacheKey);
       if (cached) {
-        return JSON.parse(cached);
+        try {
+          return JSON.parse(cached);
+        } catch (parseErr) {
+          console.error('JSON parse error for cache:', cacheKey, parseErr.message);
+          await redis.del(cacheKey).catch(() => {});
+        }
       }
     } catch (err) {
-      console.warn('Redis cache read error:', err.message);
+      console.error('Redis cache read error:', err.message);
     }
 
     const [config] = await sequelize.query(`
@@ -178,6 +194,14 @@ class IndustryConfigService {
    * @returns {object} 更新后的配置
    */
   async updateConfig(industryCode, updates) {
+    // 输入验证
+    if (!industryCode || typeof industryCode !== 'string') {
+      throw new Error('无效的行业代码');
+    }
+    if (industryCode.length > 50 || !/^[a-z_]+$/.test(industryCode)) {
+      throw new Error('行业代码格式错误');
+    }
+
     const allowedFields = [
       'conservative_factor',
       'cov_div_min',
@@ -203,9 +227,15 @@ class IndustryConfigService {
       throw new Error('没有有效的更新字段');
     }
 
-    // 构建更新SQL
+    // 构建更新SQL - 双重验证确保字段名安全
     const setClause = Object.keys(filteredUpdates)
-      .map(key => `${key} = :${key}`)
+      .map(key => {
+        // 再次验证字段名在白名单中
+        if (!allowedFields.includes(key)) {
+          throw new Error(`非法字段: ${key}`);
+        }
+        return `${key} = :${key}`;
+      })
       .join(', ');
 
     await sequelize.query(`

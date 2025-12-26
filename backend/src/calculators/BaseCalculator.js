@@ -61,18 +61,30 @@ class BaseCalculator {
    * @returns {number} CAGR (小数形式，如0.1表示10%)
    */
   calculateCAGR(startValue, endValue, years) {
-    if (!startValue || startValue <= 0 || !endValue || years <= 0) return 0;
+    // 基本验证：年数必须为正
+    if (!years || years <= 0) return 0;
+    // 基本验证：值不能为空
+    if (startValue === null || startValue === undefined || endValue === null || endValue === undefined) return 0;
+    // 基本验证：值不能为NaN
+    if (isNaN(startValue) || isNaN(endValue)) return 0;
+
+    // 防止接近零的除法（使用极小值阈值）
+    const EPSILON = 1e-10;
 
     // 处理负值情况
     if (startValue < 0 && endValue < 0) {
       // 两个都是负数，计算亏损收窄/扩大
+      if (Math.abs(startValue) < EPSILON) return 0;
       return Math.pow(endValue / startValue, 1 / years) - 1;
     }
+
+    // 一正一负，无法计算有意义的CAGR
     if (startValue < 0 || endValue < 0) {
-      // 一正一负，无法计算有意义的CAGR
       return 0;
     }
 
+    // 正常情况：两个都是正数
+    if (startValue < EPSILON) return 0;
     return Math.pow(endValue / startValue, 1 / years) - 1;
   }
 

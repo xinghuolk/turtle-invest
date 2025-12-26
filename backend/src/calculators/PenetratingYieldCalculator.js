@@ -131,10 +131,38 @@ class PenetratingYieldCalculator extends BaseCalculator {
       ? parseFloat(latestFinancial.free_cash_flow)
       : null;
 
-    // 获取回购金额
-    const buybackAmount = latestFinancial.buyback_amount
-      ? parseFloat(latestFinancial.buyback_amount)
-      : 0;
+    // 获取回购金额（TTM口径：过去12个月）
+    // 计算方法：当前年份的回购 + 上一年度回购的剩余月份部分
+    // 简化处理：取当前年和上一年的回购总额，按月份比例计算TTM
+    const currentYear = new Date().getFullYear();
+    const currentMonth = new Date().getMonth() + 1; // 1-12
+
+    let buybackAmount = 0;
+    const buybackByYear = {};
+    for (const f of financials) {
+      if (f.buyback_amount && f.report_year) {
+        buybackByYear[f.report_year] = parseFloat(f.buyback_amount);
+      }
+    }
+
+    // TTM计算：当前年份已过月份的回购 + 上一年剩余月份的回购
+    // 例如：2025年6月，TTM = 2025年回购×(6/12) + 2024年回购×(6/12)
+    // 简化：如果有当前年数据，用当前年；否则用最近一年完整数据
+    if (buybackByYear[currentYear]) {
+      // 当前年有数据：按比例计算TTM
+      const currentYearBuyback = buybackByYear[currentYear] || 0;
+      const lastYearBuyback = buybackByYear[currentYear - 1] || 0;
+      // 当前年按已过月份占比，上一年按剩余月份占比
+      buybackAmount = currentYearBuyback + lastYearBuyback * ((12 - currentMonth) / 12);
+    } else if (buybackByYear[currentYear - 1]) {
+      // 只有上一年数据：直接使用（最近完整年度）
+      buybackAmount = buybackByYear[currentYear - 1];
+    } else {
+      // 使用最新财报的回购数据
+      buybackAmount = latestFinancial.buyback_amount
+        ? parseFloat(latestFinancial.buyback_amount)
+        : 0;
+    }
 
     // 聚合年度分红记录
     const totalShares = stock.total_shares

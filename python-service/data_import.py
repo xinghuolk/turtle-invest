@@ -3,6 +3,12 @@
 """
 数据导入脚本 - 获取样本股票数据并导入数据库
 支持A股和港股
+
+使用方式:
+  python data_import.py              # 增量更新（只获取缺失数据）
+  python data_import.py --force      # 强制全量刷新所有数据
+  python data_import.py --stock 600519  # 只更新指定股票
+  python data_import.py --missing    # 只更新缺少数据的股票
 """
 
 import akshare as ak
@@ -13,6 +19,7 @@ import time
 from datetime import datetime, timedelta
 import sys
 import re
+import argparse
 
 # 数据库配置
 DB_CONFIG = {
@@ -59,9 +66,12 @@ A_STOCKS = {
     # 通信 (2只)
     '600941': {'name': '中国移动', 'industry_l1': '通信', 'industry_l2': '电信运营'},
     '601728': {'name': '中国电信', 'industry_l1': '通信', 'industry_l2': '电信运营'},
+
+    # 航运 (1只)
+    '601919': {'name': '中远海控', 'industry_l1': '交通运输', 'industry_l2': '航运'},
 }
 
-# 港股样本股票 (9只)
+# 港股样本股票 (10只)
 HK_STOCKS = {
     '00001': {'name': '长和', 'industry_l1': '综合企业', 'industry_l2': '多元化控股'},
     '01113': {'name': '长实集团', 'industry_l1': '房地产', 'industry_l2': '房地产开发'},
@@ -72,6 +82,7 @@ HK_STOCKS = {
     '01448': {'name': '福寿园', 'industry_l1': '殡葬服务', 'industry_l2': '墓园运营'},
     '00696': {'name': '中国民航信息网络', 'industry_l1': '信息技术', 'industry_l2': '航空信息服务'},
     '09987': {'name': '百胜中国', 'industry_l1': '餐饮', 'industry_l2': '快餐连锁'},
+    '01919': {'name': '中远海控', 'industry_l1': '交通运输', 'industry_l2': '航运'},
 }
 
 
@@ -129,13 +140,137 @@ def import_stocks():
     conn.close()
 
 
-def import_daily_quotes(code, name, years=3):
-    """导入历史行情数据"""
+def get_stock_data_status():
+    """获取每只股票的数据状态，用于增量更新判断"""
+    conn = get_db_connection()
+    cur = conn.cursor()
+
+    # 获取每只股票的最新行情日期、行情数量、财务数量
+    cur.execute("""
+        SELECT
+            s.stock_code,
+            s.stock_name,
+            s.market,
+            (SELECT MAX(trade_date) FROM daily_quotes dq WHERE dq.stock_code = s.stock_code) as latest_quote_date,
+            (SELECT COUNT(*) FROM daily_quotes dq WHERE dq.stock_code = s.stock_code) as quote_count,
+            (SELECT COUNT(*) FROM financial_statements fs WHERE fs.stock_code = s.stock_code) as financial_count,
+            (SELECT COUNT(*) FROM dividend_records dr WHERE dr.stock_code = s.stock_code) as dividend_count
+        FROM stocks s
+        WHERE s.status = 'active'
+    """)
+
+    results = {}
+    for row in cur.fetchall():
+        results[row[0]] = {
+            'name': row[1],
+            'market': row[2],
+            'latest_quote_date': row[3],
+            'quote_count': row[4],
+            'financial_count': row[5],
+            'dividend_count': row[6]
+        }
+
+    cur.close()
+    conn.close()
+    return results
+
+
+def get_stocks_needing_update(force=False):
+    """获取需要更新的股票列表
+
+    Args:
+        force: 是否强制更新所有股票
+
+    Returns:
+        dict: 需要更新的股票，分为 needs_quotes, needs_financial, needs_dividend
+    """
+    if force:
+        # 强制模式：更新所有股票
+        return {
+            'needs_quotes': {**A_STOCKS, **HK_STOCKS},
+            'needs_financial': {**A_STOCKS, **HK_STOCKS},
+            'needs_dividend': {**A_STOCKS, **HK_STOCKS},
+        }
+
+    status = get_stock_data_status()
+    today = datetime.now().date()
+
+    needs_quotes = {}
+    needs_financial = {}
+    needs_dividend = {}
+
+    all_stocks = {**A_STOCKS, **HK_STOCKS}
+
+    for code, info in all_stocks.items():
+        stock_status = status.get(code)
+
+        if not stock_status:
+            # 新股票，需要全部更新
+            needs_quotes[code] = info
+            needs_financial[code] = info
+            needs_dividend[code] = info
+            continue
+
+        # 检查行情数据
+        # 如果没有行情数据，或者最新日期距今超过1天，需要更新
+        if stock_status['quote_count'] == 0:
+            needs_quotes[code] = info
+        elif stock_status['latest_quote_date']:
+            days_old = (today - stock_status['latest_quote_date']).days
+            if days_old > 1:  # 超过1天没更新
+                needs_quotes[code] = info
+
+        # 检查财务数据 - 如果少于2期，需要更新
+        if stock_status['financial_count'] < 2:
+            needs_financial[code] = info
+
+        # 检查分红数据 - 如果没有分红记录，需要更新
+        if stock_status['dividend_count'] == 0:
+            needs_dividend[code] = info
+
+    return {
+        'needs_quotes': needs_quotes,
+        'needs_financial': needs_financial,
+        'needs_dividend': needs_dividend,
+    }
+
+
+def import_daily_quotes(code, name, years=3, incremental=True):
+    """导入历史行情数据
+
+    Args:
+        code: 股票代码
+        name: 股票名称
+        years: 获取多少年的历史数据
+        incremental: 是否增量更新（只获取最新日期之后的数据）
+    """
     print(f"  获取 {code} {name} 行情数据...", end=' ')
 
     try:
         end_date = datetime.now().strftime("%Y%m%d")
-        start_date = (datetime.now() - timedelta(days=365*years)).strftime("%Y%m%d")
+
+        # 增量模式：从数据库最新日期开始获取
+        if incremental:
+            conn = get_db_connection()
+            cur = conn.cursor()
+            cur.execute("""
+                SELECT MAX(trade_date) FROM daily_quotes WHERE stock_code = %s
+            """, (code,))
+            result = cur.fetchone()
+            cur.close()
+            conn.close()
+
+            if result[0]:
+                # 从最新日期的下一天开始
+                start_date = (result[0] + timedelta(days=1)).strftime("%Y%m%d")
+                if start_date >= end_date:
+                    print("✓ 已是最新")
+                    return 0
+            else:
+                # 没有数据，获取全量
+                start_date = (datetime.now() - timedelta(days=365*years)).strftime("%Y%m%d")
+        else:
+            start_date = (datetime.now() - timedelta(days=365*years)).strftime("%Y%m%d")
 
         df = ak.stock_zh_a_hist(
             symbol=code,
@@ -236,7 +371,10 @@ def import_financial_statements(code, name):
                 capex = None
                 if i < len(cashflow_df):
                     operating_cf = cashflow_df.iloc[i].get('经营活动产生的现金流量净额', None)
-                    capex = cashflow_df.iloc[i].get('购建固定资产、无形资产和其他长期资产支付的现金', None)
+                    # 新浪API字段名为"...所支付的现金"，尝试两种可能的字段名
+                    capex = cashflow_df.iloc[i].get('购建固定资产、无形资产和其他长期资产所支付的现金', None)
+                    if capex is None or pd.isna(capex):
+                        capex = cashflow_df.iloc[i].get('购建固定资产、无形资产和其他长期资产支付的现金', None)
 
                 # 从资产负债表提取
                 total_assets = None
@@ -247,6 +385,8 @@ def import_financial_statements(code, name):
                 long_term_debt = None
                 bonds_payable = None
                 current_portion_of_long_term_debt = None
+                accounts_receivable = None
+                inventory = None
                 if i < len(balance_df):
                     total_assets = balance_df.iloc[i].get('资产总计', None)
                     total_liabilities = balance_df.iloc[i].get('负债合计', None)
@@ -258,6 +398,18 @@ def import_financial_statements(code, name):
                     long_term_debt = balance_df.iloc[i].get('长期借款', None)
                     bonds_payable = balance_df.iloc[i].get('应付债券', None)
                     current_portion_of_long_term_debt = balance_df.iloc[i].get('一年内到期的非流动负债', None)
+                    # 应收账款和存货
+                    accounts_receivable = balance_df.iloc[i].get('应收账款', None)
+                    inventory = balance_df.iloc[i].get('存货', None)
+
+                # 从利润表提取费用项
+                rd_expense = None
+                selling_expense = None
+                admin_expense = None
+                if i < len(income_df):
+                    rd_expense = income_df.iloc[i].get('研发费用', None)
+                    selling_expense = income_df.iloc[i].get('销售费用', None)
+                    admin_expense = income_df.iloc[i].get('管理费用', None)
 
                 # 转换为数值，处理None
                 def to_decimal(val):
@@ -286,7 +438,12 @@ def import_financial_statements(code, name):
                     to_decimal(long_term_debt),
                     to_decimal(bonds_payable),
                     to_decimal(current_portion_of_long_term_debt),
-                    to_decimal(interest_expense)
+                    to_decimal(interest_expense),
+                    to_decimal(accounts_receivable),
+                    to_decimal(inventory),
+                    to_decimal(rd_expense),
+                    to_decimal(selling_expense),
+                    to_decimal(admin_expense)
                 ))
 
             except Exception as e:
@@ -299,18 +456,28 @@ def import_financial_statements(code, name):
                     total_assets, total_liabilities, total_equity,
                     operating_cash_flow, investing_cash_flow, financing_cash_flow, free_cash_flow,
                     cash_and_equivalents, short_term_debt, long_term_debt,
-                    bonds_payable, current_portion_of_long_term_debt, interest_expense
+                    bonds_payable, current_portion_of_long_term_debt, interest_expense,
+                    accounts_receivable, inventory, rd_expense, selling_expense, admin_expense
                 ) VALUES %s
                 ON CONFLICT (stock_code, report_year, report_type) DO UPDATE SET
                     revenue = EXCLUDED.revenue,
                     net_profit = EXCLUDED.net_profit,
                     total_assets = EXCLUDED.total_assets,
+                    total_liabilities = EXCLUDED.total_liabilities,
+                    total_equity = EXCLUDED.total_equity,
+                    operating_cash_flow = EXCLUDED.operating_cash_flow,
+                    free_cash_flow = EXCLUDED.free_cash_flow,
                     cash_and_equivalents = EXCLUDED.cash_and_equivalents,
                     short_term_debt = EXCLUDED.short_term_debt,
                     long_term_debt = EXCLUDED.long_term_debt,
                     bonds_payable = EXCLUDED.bonds_payable,
                     current_portion_of_long_term_debt = EXCLUDED.current_portion_of_long_term_debt,
                     interest_expense = EXCLUDED.interest_expense,
+                    accounts_receivable = EXCLUDED.accounts_receivable,
+                    inventory = EXCLUDED.inventory,
+                    rd_expense = EXCLUDED.rd_expense,
+                    selling_expense = EXCLUDED.selling_expense,
+                    admin_expense = EXCLUDED.admin_expense,
                     updated_at = CURRENT_TIMESTAMP
             """
             execute_values(cur, insert_sql, financial_data)
@@ -344,18 +511,24 @@ def import_dividend_records(code, name):
         dividend_data = []
         for _, row in df.iterrows():
             try:
-                report_date = row.get('报告日期', '')
-                dividend_year = int(str(report_date)[:4]) if report_date else None
+                # 报告时间格式如 "2023年报"，提取年份
+                report_time = row.get('报告时间', '')
+                dividend_year = None
+                if report_time:
+                    year_match = re.search(r'(\d{4})', str(report_time))
+                    if year_match:
+                        dividend_year = int(year_match.group(1))
 
-                # 每股派息（每10股转换为每股）
-                cash_dividend = row.get('每股派息', 0)
-                if cash_dividend and not pd.isna(cash_dividend):
-                    cash_dividend = float(cash_dividend) / 10
+                # 派息比例是每10股派息金额，转换为每股
+                payout_ratio = row.get('派息比例', 0)
+                if payout_ratio and not pd.isna(payout_ratio):
+                    cash_dividend = float(payout_ratio) / 10
                 else:
                     cash_dividend = None
 
-                ex_date = row.get('除权除息日', None)
-                if pd.isna(ex_date):
+                # 除权日字段
+                ex_date = row.get('除权日', None)
+                if pd.isna(ex_date) or ex_date is None:
                     ex_date = None
 
                 dividend_data.append((
@@ -477,21 +650,52 @@ def import_realtime_quotes():
 
 # ============ 港股数据导入函数 ============
 
-def import_hk_daily_quotes(code, name, years=3):
-    """导入港股历史行情数据"""
+def import_hk_daily_quotes(code, name, years=3, incremental=True):
+    """导入港股历史行情数据
+
+    Args:
+        code: 股票代码
+        name: 股票名称
+        years: 获取多少年的历史数据
+        incremental: 是否增量更新
+    """
     print(f"  获取 {code} {name} 行情数据...", end=' ')
 
     try:
+        # 增量模式：检查数据库中的最新日期
+        if incremental:
+            conn = get_db_connection()
+            cur = conn.cursor()
+            cur.execute("""
+                SELECT MAX(trade_date) FROM daily_quotes WHERE stock_code = %s
+            """, (code,))
+            result = cur.fetchone()
+            cur.close()
+            conn.close()
+
+            latest_date = result[0] if result[0] else None
+        else:
+            latest_date = None
+
         df = ak.stock_hk_daily(symbol=code, adjust="qfq")
 
         if df is None or len(df) == 0:
             print("❌ 无数据")
             return 0
 
-        # 只取最近N年的数据，处理日期格式
-        cutoff_date = datetime.now() - timedelta(days=365*years)
+        # 处理日期格式
         df['date'] = pd.to_datetime(df['date'])
-        df = df[df['date'] >= cutoff_date]
+
+        # 增量模式：只取最新日期之后的数据
+        if incremental and latest_date:
+            df = df[df['date'].dt.date > latest_date]
+            if len(df) == 0:
+                print("✓ 已是最新")
+                return 0
+        else:
+            # 只取最近N年的数据
+            cutoff_date = datetime.now() - timedelta(days=365*years)
+            df = df[df['date'] >= cutoff_date]
 
         conn = get_db_connection()
         cur = conn.cursor()
@@ -1116,18 +1320,20 @@ def import_a_stock_buyback_data():
         # 计算注销型回购金额（确保转换为Python原生float类型）
         buyback_amount = float(announced_amount * cancellation_ratio)
 
-        # 确定年份
+        # 确定年份：按回购实际完成年份存储（TTM口径）
+        # 业界标准：回购收益率 = 过去12个月回购金额 / 当前市值
         if status in ['完成实施', '实施中']:
             date_str = str(row.get('最新公告日期', ''))
             if date_str and len(date_str) >= 4:
-                year = int(date_str[:4])
+                year = int(date_str[:4])  # 按实际公告年份存储
             else:
                 year = current_year
         else:
-            # 计划中的回购归属到当前年度
+            # 计划中/股东大会通过的回购，归属当前年度
             year = current_year
 
-        # 更新到 financial_statements 表
+        # 更新或插入到 financial_statements 表
+        # 先尝试更新
         update_sql = """
             UPDATE financial_statements
             SET buyback_amount = COALESCE(buyback_amount, 0) + %s,
@@ -1136,12 +1342,21 @@ def import_a_stock_buyback_data():
         """
         cur.execute(update_sql, (buyback_amount, code, year))
 
-        if cur.rowcount > 0:
-            updated_stocks.add(code)
-            stock_name = A_STOCKS.get(code, {}).get('name', code)
-            print(f"  {code} {stock_name}: {status}, {year}年, "
-                  f"公告{announced_amount/1e8:.2f}亿 × {cancellation_ratio*100:.0f}% = "
-                  f"注销{buyback_amount/1e8:.2f}亿元")
+        # 如果没有对应年份的记录，插入一条只有回购数据的记录
+        if cur.rowcount == 0:
+            insert_sql = """
+                INSERT INTO financial_statements (stock_code, report_year, report_type, buyback_amount)
+                VALUES (%s, %s, 'annual', %s)
+                ON CONFLICT (stock_code, report_year, report_type)
+                DO UPDATE SET buyback_amount = COALESCE(financial_statements.buyback_amount, 0) + EXCLUDED.buyback_amount
+            """
+            cur.execute(insert_sql, (code, year, buyback_amount))
+
+        updated_stocks.add(code)
+        stock_name = A_STOCKS.get(code, {}).get('name', code)
+        print(f"  {code} {stock_name}: {status}, {year}年, "
+              f"公告{announced_amount/1e8:.2f}亿 × {cancellation_ratio*100:.0f}% = "
+              f"注销{buyback_amount/1e8:.2f}亿元")
 
     conn.commit()
     cur.close()
@@ -1170,80 +1385,166 @@ def update_sync_status(sync_type, status, records=0, error=None):
     conn.close()
 
 
+def parse_args():
+    """解析命令行参数"""
+    parser = argparse.ArgumentParser(
+        description='龟龟投资 - 数据导入脚本',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+示例:
+  python data_import.py              # 增量更新（默认，只获取缺失/过期数据）
+  python data_import.py --force      # 强制全量刷新所有数据
+  python data_import.py --missing    # 只更新缺少数据的股票
+  python data_import.py --stock 600519       # 只更新指定A股
+  python data_import.py --stock 00001        # 只更新指定港股
+  python data_import.py --stock 600519,00001 # 更新多只股票
+        """
+    )
+    parser.add_argument('--force', '-f', action='store_true',
+                        help='强制全量刷新所有数据（忽略增量更新逻辑）')
+    parser.add_argument('--missing', '-m', action='store_true',
+                        help='只更新缺少数据的股票（行情或财务数据为0的）')
+    parser.add_argument('--stock', '-s', type=str,
+                        help='只更新指定股票代码（多个用逗号分隔）')
+    parser.add_argument('--no-realtime', action='store_true',
+                        help='跳过实时行情更新')
+    return parser.parse_args()
+
+
 def main():
     """主函数"""
+    args = parse_args()
+
     print("=" * 60)
     print("龟龟投资 - 数据导入脚本")
     print("=" * 60)
     print(f"开始时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    print(f"A股样本: {len(A_STOCKS)} 只")
-    print(f"港股样本: {len(HK_STOCKS)} 只")
-    print(f"总计: {len(A_STOCKS) + len(HK_STOCKS)} 只")
 
-    # 1. 导入股票基础信息
+    # 确定更新模式
+    if args.force:
+        mode = "强制全量刷新"
+        incremental = False
+    elif args.missing:
+        mode = "只更新缺失数据"
+        incremental = True
+    else:
+        mode = "增量更新"
+        incremental = True
+
+    print(f"更新模式: {mode}")
+
+    # 确定要更新的股票
+    if args.stock:
+        # 只更新指定股票
+        stock_codes = [s.strip() for s in args.stock.split(',')]
+        a_stocks_to_update = {k: v for k, v in A_STOCKS.items() if k in stock_codes}
+        hk_stocks_to_update = {k: v for k, v in HK_STOCKS.items() if k in stock_codes}
+        print(f"指定股票: {', '.join(stock_codes)}")
+    elif args.missing:
+        # 只更新缺失数据的股票
+        update_info = get_stocks_needing_update(force=False)
+        a_stocks_to_update = {k: v for k, v in update_info['needs_quotes'].items() if k in A_STOCKS}
+        hk_stocks_to_update = {k: v for k, v in update_info['needs_quotes'].items() if k in HK_STOCKS}
+        print(f"缺失行情数据: A股 {len(a_stocks_to_update)} 只, 港股 {len(hk_stocks_to_update)} 只")
+    else:
+        # 增量或全量更新
+        if args.force:
+            a_stocks_to_update = A_STOCKS
+            hk_stocks_to_update = HK_STOCKS
+        else:
+            # 增量模式：根据数据状态决定更新哪些
+            update_info = get_stocks_needing_update(force=False)
+            a_stocks_to_update = {k: v for k, v in update_info['needs_quotes'].items() if k in A_STOCKS}
+            hk_stocks_to_update = {k: v for k, v in update_info['needs_quotes'].items() if k in HK_STOCKS}
+
+    print(f"待更新: A股 {len(a_stocks_to_update)} 只, 港股 {len(hk_stocks_to_update)} 只")
+    print(f"总计: {len(a_stocks_to_update) + len(hk_stocks_to_update)} 只")
+
+    # 1. 导入股票基础信息（始终执行）
     import_stocks()
     update_sync_status('stock_list', 'success', len(A_STOCKS) + len(HK_STOCKS))
 
-    # ========== A股数据导入 ==========
-    print("\n" + "=" * 40)
-    print("A股数据导入")
-    print("=" * 40)
-
-    # 2. 导入A股行情数据
-    print("\n=== 导入A股历史行情数据 ===")
     quotes_count = 0
-    for code, info in A_STOCKS.items():
-        count = import_daily_quotes(code, info['name'])
-        quotes_count += count
-        time.sleep(0.5)
-
-    # 3. 导入A股财务数据
-    print("\n=== 导入A股财务报表数据 ===")
     financial_count = 0
-    for code, info in A_STOCKS.items():
-        count = import_financial_statements(code, info['name'])
-        financial_count += count
-        time.sleep(0.5)
-
-    # 4. 导入A股分红数据
-    print("\n=== 导入A股分红记录 ===")
     dividend_count = 0
-    for code, info in A_STOCKS.items():
-        count = import_dividend_records(code, info['name'])
-        dividend_count += count
-        time.sleep(0.5)
 
-    # 5. 获取A股实时行情更新市值
-    import_realtime_quotes()
+    # ========== A股数据导入 ==========
+    if a_stocks_to_update:
+        print("\n" + "=" * 40)
+        print(f"A股数据导入 ({len(a_stocks_to_update)} 只)")
+        print("=" * 40)
+
+        # 2. 导入A股行情数据
+        print("\n=== 导入A股历史行情数据 ===")
+        for code, info in a_stocks_to_update.items():
+            count = import_daily_quotes(code, info['name'], incremental=incremental)
+            quotes_count += count
+            time.sleep(0.5)
+
+        # 3. 导入A股财务数据（只对缺少财务数据的股票）
+        if args.force or args.missing:
+            print("\n=== 导入A股财务报表数据 ===")
+            for code, info in a_stocks_to_update.items():
+                count = import_financial_statements(code, info['name'])
+                financial_count += count
+                time.sleep(0.5)
+
+        # 4. 导入A股分红数据
+        if args.force or args.missing:
+            print("\n=== 导入A股分红记录 ===")
+            for code, info in a_stocks_to_update.items():
+                count = import_dividend_records(code, info['name'])
+                dividend_count += count
+                time.sleep(0.5)
+
+        # 5. 获取A股实时行情更新市值
+        if not args.no_realtime:
+            import_realtime_quotes()
+
+        # 5.1 导入A股回购数据
+        if args.force or args.missing:
+            import_a_stock_buyback_data()
+    else:
+        print("\n✓ A股数据已是最新，无需更新")
 
     # ========== 港股数据导入 ==========
-    print("\n" + "=" * 40)
-    print("港股数据导入")
-    print("=" * 40)
+    if hk_stocks_to_update:
+        print("\n" + "=" * 40)
+        print(f"港股数据导入 ({len(hk_stocks_to_update)} 只)")
+        print("=" * 40)
 
-    # 6. 导入港股行情数据
-    print("\n=== 导入港股历史行情数据 ===")
-    for code, info in HK_STOCKS.items():
-        count = import_hk_daily_quotes(code, info['name'])
-        quotes_count += count
-        time.sleep(0.5)
+        # 6. 导入港股行情数据
+        print("\n=== 导入港股历史行情数据 ===")
+        for code, info in hk_stocks_to_update.items():
+            count = import_hk_daily_quotes(code, info['name'], incremental=incremental)
+            quotes_count += count
+            time.sleep(0.5)
 
-    # 7. 导入港股财务数据
-    print("\n=== 导入港股财务数据 ===")
-    for code, info in HK_STOCKS.items():
-        count = import_hk_financial(code, info['name'])
-        financial_count += count
-        time.sleep(0.5)
+        # 7. 导入港股财务数据
+        if args.force or args.missing:
+            print("\n=== 导入港股财务数据 ===")
+            for code, info in hk_stocks_to_update.items():
+                count = import_hk_financial(code, info['name'])
+                financial_count += count
+                time.sleep(0.5)
 
-    # 8. 导入港股分红数据
-    print("\n=== 导入港股分红记录 ===")
-    for code, info in HK_STOCKS.items():
-        count = import_hk_dividend(code, info['name'])
-        dividend_count += count
-        time.sleep(0.5)
+        # 8. 导入港股分红数据
+        if args.force or args.missing:
+            print("\n=== 导入港股分红记录 ===")
+            for code, info in hk_stocks_to_update.items():
+                count = import_hk_dividend(code, info['name'])
+                dividend_count += count
+                time.sleep(0.5)
 
-    # 9. 获取港股实时行情更新市值
-    import_hk_realtime_quotes()
+        # 9. 获取港股实时行情更新市值
+        if not args.no_realtime:
+            import_hk_realtime_quotes()
+
+        # 9.1 导入港股回购数据
+        if args.force or args.missing:
+            import_hk_buyback_data()
+    else:
+        print("\n✓ 港股数据已是最新，无需更新")
 
     # 更新同步状态
     update_sync_status('daily_quotes', 'success', quotes_count)

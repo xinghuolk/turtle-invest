@@ -46,3 +46,5 @@ scripts/check_tushare_token.js
 # Temporary files
 *.tmp
 *.temp
+
+.mcp.json

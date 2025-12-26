@@ -19,20 +19,49 @@ class IndicatorCalculationService {
   }
 
   /**
+   * 验证股票代码格式
+   * @param {string} code - 股票代码
+   * @returns {string} 标准化后的代码
+   */
+  validateStockCode(code) {
+    if (!code || typeof code !== 'string') {
+      throw new Error('无效的股票代码');
+    }
+    const trimmed = code.trim();
+    if (trimmed.length === 0 || trimmed.length > 20) {
+      throw new Error('股票代码长度无效');
+    }
+    // 支持 A股(6位) 和 港股(5位)，可带后缀
+    if (!/^[A-Z0-9]{5,6}(\.(SH|SZ|HK))?$/i.test(trimmed)) {
+      throw new Error('股票代码格式错误');
+    }
+    return trimmed.toUpperCase();
+  }
+
+  /**
    * 计算单只股票的所有指标
    * @param {string} stockCode - 股票代码 (支持 600519 或 600519.SH 格式)
    * @returns {object|null} 计算结果
    */
   async calculateStock(stockCode) {
+    // 输入验证
+    let validatedCode;
+    try {
+      validatedCode = this.validateStockCode(stockCode);
+    } catch (err) {
+      console.error('股票代码验证失败:', err.message);
+      return null;
+    }
+
     // 标准化股票代码 (支持带后缀和不带后缀两种格式)
-    const baseCode = stockCode.split('.')[0];
+    const baseCode = validatedCode.split('.')[0];
 
     // 1. 获取股票基础信息 (支持两种格式匹配)
     const [stock] = await sequelize.query(`
       SELECT stock_code, stock_name, industry_l1, market, total_shares
-      FROM stocks WHERE stock_code = :stockCode OR stock_code = :baseCode
+      FROM stocks WHERE stock_code = :validatedCode OR stock_code = :baseCode
     `, {
-      replacements: { stockCode, baseCode },
+      replacements: { validatedCode, baseCode },
       type: sequelize.QueryTypes.SELECT
     });
 
@@ -45,75 +74,89 @@ class IndicatorCalculationService {
 
     const industry = stock.industry_l1 || 'default';
 
-    // 2. 获取行业配置
-    const industryConfig = await IndustryConfigService.getConfigByIndustryName(industry);
+    // 2-5. 并行获取行业配置、行情、财务数据、分红数据
+    const [
+      industryConfig,
+      quoteResult,
+      financials,
+      dividends,
+      preCalcResult
+    ] = await Promise.all([
+      // 2. 获取行业配置
+      IndustryConfigService.getConfigByIndustryName(industry),
 
-    // 3. 获取最新行情
-    const [quote] = await sequelize.query(`
-      SELECT close_price, total_market_cap, trade_date
-      FROM daily_quotes
-      WHERE stock_code = :actualStockCode
-      ORDER BY trade_date DESC
-      LIMIT 1
-    `, {
-      replacements: { actualStockCode },
-      type: sequelize.QueryTypes.SELECT
-    });
+      // 3. 获取最新行情
+      sequelize.query(`
+        SELECT close_price, total_market_cap, trade_date
+        FROM daily_quotes
+        WHERE stock_code = :actualStockCode
+        ORDER BY trade_date DESC
+        LIMIT 1
+      `, {
+        replacements: { actualStockCode },
+        type: sequelize.QueryTypes.SELECT
+      }),
 
+      // 4. 获取近5年财务数据
+      sequelize.query(`
+        SELECT report_year, net_profit, net_profit_deducted, operating_cash_flow,
+               free_cash_flow, roe, revenue, total_assets, total_liabilities,
+               asset_liability_ratio, current_ratio,
+               cash_and_equivalents, short_term_debt, long_term_debt,
+               bonds_payable, current_portion_of_long_term_debt, interest_expense,
+               buyback_amount
+        FROM financial_statements
+        WHERE stock_code = :actualStockCode AND report_type = 'annual'
+        ORDER BY report_year DESC
+        LIMIT 5
+      `, {
+        replacements: { actualStockCode },
+        type: sequelize.QueryTypes.SELECT
+      }),
+
+      // 5. 获取分红数据
+      sequelize.query(`
+        SELECT
+          d.dividend_year,
+          d.cash_dividend,
+          d.dividend_ratio,
+          f.net_profit
+        FROM dividend_records d
+        LEFT JOIN financial_statements f ON d.stock_code = f.stock_code
+            AND d.dividend_year = f.report_year AND f.report_type = 'annual'
+        WHERE d.stock_code = :actualStockCode
+        ORDER BY d.dividend_year DESC
+      `, {
+        replacements: { actualStockCode },
+        type: sequelize.QueryTypes.SELECT
+      }),
+
+      // 5.1 尝试从预计算数据获取支付率（作为fallback）
+      sequelize.query(`
+        SELECT payout_ratio FROM calculated_indicators
+        WHERE stock_code = :actualStockCode
+        ORDER BY calc_date DESC LIMIT 1
+      `, {
+        replacements: { actualStockCode },
+        type: sequelize.QueryTypes.SELECT
+      })
+    ]);
+
+    // 解析查询结果
+    const quote = quoteResult[0];
+    const preCalc = preCalcResult[0];
+    let preCalculatedPayoutRatio = null;
+    if (preCalc && preCalc.payout_ratio) {
+      preCalculatedPayoutRatio = parseFloat(preCalc.payout_ratio);
+    }
+
+    // 验证必要数据
     if (!quote || !quote.total_market_cap) {
       return null;
     }
 
-    // 4. 获取近5年财务数据
-    const financials = await sequelize.query(`
-      SELECT report_year, net_profit, net_profit_deducted, operating_cash_flow,
-             free_cash_flow, roe, revenue, total_assets, total_liabilities,
-             asset_liability_ratio, current_ratio,
-             cash_and_equivalents, short_term_debt, long_term_debt,
-             bonds_payable, current_portion_of_long_term_debt, interest_expense,
-             buyback_amount
-      FROM financial_statements
-      WHERE stock_code = :actualStockCode AND report_type = 'annual'
-      ORDER BY report_year DESC
-      LIMIT 5
-    `, {
-      replacements: { actualStockCode },
-      type: sequelize.QueryTypes.SELECT
-    });
-
     if (!financials || financials.length === 0) {
       return null;
-    }
-
-    // 5. 获取分红数据
-    const dividends = await sequelize.query(`
-      SELECT
-        d.dividend_year,
-        d.cash_dividend,
-        d.dividend_ratio,
-        f.net_profit
-      FROM dividend_records d
-      LEFT JOIN financial_statements f ON d.stock_code = f.stock_code
-          AND d.dividend_year = f.report_year AND f.report_type = 'annual'
-      WHERE d.stock_code = :actualStockCode
-      ORDER BY d.dividend_year DESC
-    `, {
-      replacements: { actualStockCode },
-      type: sequelize.QueryTypes.SELECT
-    });
-
-    // 5.1 尝试从预计算数据获取支付率（作为fallback）
-    let preCalculatedPayoutRatio = null;
-    const [preCalc] = await sequelize.query(`
-      SELECT payout_ratio FROM calculated_indicators
-      WHERE stock_code = :actualStockCode
-      ORDER BY calc_date DESC LIMIT 1
-    `, {
-      replacements: { actualStockCode },
-      type: sequelize.QueryTypes.SELECT
-    });
-    if (preCalc && preCalc.payout_ratio) {
-      preCalculatedPayoutRatio = parseFloat(preCalc.payout_ratio);
     }
 
     // 6. 计算穿透回报率
