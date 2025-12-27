@@ -9,6 +9,9 @@
   python data_import.py --force      # 强制全量刷新所有数据
   python data_import.py --stock 600519  # 只更新指定股票
   python data_import.py --missing    # 只更新缺少数据的股票
+  python data_import.py --no-fallback   # 禁用后备数据源（财报API）
+  python data_import.py --validate      # 启用数据交叉校验
+  python data_import.py --validate-only # 仅执行数据校验，不导入数据
 """
 
 import akshare as ak
@@ -20,6 +23,15 @@ from datetime import datetime, timedelta
 import sys
 import re
 import argparse
+import logging
+
+# 财报API后备数据源
+from report_api_client import ReportAPIClient, Market, ReportType, FinancialData, get_report_client
+from data_validator import DataValidator, get_validator
+
+# 配置日志
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+logger = logging.getLogger(__name__)
 
 # 数据库配置
 DB_CONFIG = {
@@ -330,9 +342,22 @@ def import_daily_quotes(code, name, years=3, incremental=True):
         return 0
 
 
-def import_financial_statements(code, name):
-    """导入财务报表数据"""
+def import_financial_statements(code, name, enable_fallback=True, enable_validation=False):
+    """导入财务报表数据
+
+    Args:
+        code: 股票代码
+        name: 股票名称
+        enable_fallback: 是否启用后备数据源（默认启用）
+        enable_validation: 是否启用数据校验
+
+    Returns:
+        导入的记录数
+    """
     print(f"  获取 {code} {name} 财务数据...", end=' ')
+
+    akshare_success = False
+    akshare_data_list = []  # 存储用于校验的数据
 
     try:
         # 获取利润表
@@ -349,15 +374,25 @@ def import_financial_statements(code, name):
         conn = get_db_connection()
         cur = conn.cursor()
 
-        # 只取年报数据（12-31结尾）
+        # 导入所有报告期数据（年报、半年报、季报）
         financial_data = []
-        for i in range(min(len(income_df), 10)):  # 最近10期
+        for i in range(min(len(income_df), 20)):  # 最近20期（约5年所有报告期）
             try:
                 report_date = income_df.iloc[i]['报告日']
                 # 格式是 20241231 或 2024-12-31
                 report_date_str = str(report_date).replace('-', '')
-                if not report_date_str.endswith('1231'):
-                    continue
+
+                # 确定报告期类型
+                if report_date_str.endswith('1231'):
+                    report_type = 'annual'
+                elif report_date_str.endswith('0630'):
+                    report_type = 'semi_annual'
+                elif report_date_str.endswith('0930'):
+                    report_type = 'q3'
+                elif report_date_str.endswith('0331'):
+                    report_type = 'q1'
+                else:
+                    continue  # 跳过非标准报告期
 
                 report_year = int(report_date_str[:4])
 
@@ -423,7 +458,7 @@ def import_financial_statements(code, name):
                 financial_data.append((
                     code,
                     report_year,
-                    'annual',
+                    report_type,  # 动态报告期类型
                     to_decimal(revenue),
                     to_decimal(net_profit),
                     to_decimal(total_assets),
@@ -482,15 +517,57 @@ def import_financial_statements(code, name):
             """
             execute_values(cur, insert_sql, financial_data)
             conn.commit()
+            akshare_success = True
+
+            # 保存最新年报数据用于校验
+            if financial_data and enable_validation:
+                latest = financial_data[0]
+                akshare_data_list.append({
+                    'report_year': latest[1],
+                    'revenue': latest[3],
+                    'net_profit': latest[4],
+                    'total_assets': latest[5],
+                    'total_liabilities': latest[6],
+                    'total_equity': latest[7],
+                    'operating_cash_flow': latest[8],
+                    'free_cash_flow': latest[11],
+                    'cash_and_equivalents': latest[12],
+                    'accounts_receivable': latest[18],
+                    'inventory': latest[19],
+                    'rd_expense': latest[20],
+                })
 
         cur.close()
         conn.close()
 
         print(f"✅ {len(financial_data)} 期")
+
+        # 数据校验（如果启用）
+        if enable_validation and akshare_data_list:
+            latest_year = akshare_data_list[0].get('report_year')
+            fallback_data = get_fallback_financial_data(code, 'CN', latest_year, enable_fallback=True)
+            validate_financial_data(akshare_data_list[0], fallback_data, code, latest_year, enable_validation=True)
+
         return len(financial_data)
 
     except Exception as e:
         print(f"❌ 错误: {e}")
+
+        # 后备数据源：akshare失败时尝试从财报API获取
+        if enable_fallback:
+            print(f"  [后备] 尝试从财报API获取 {code} 数据...")
+            fallback_data = get_fallback_financial_data(code, 'CN', enable_fallback=True)
+
+            if fallback_data:
+                conn = get_db_connection()
+                cur = conn.cursor()
+                count = insert_fallback_data_to_db(fallback_data, code, conn, cur)
+                cur.close()
+                conn.close()
+                if count > 0:
+                    print(f"  [后备] ✅ 成功从财报API获取 {count} 期数据")
+                    return count
+
         return 0
 
 
@@ -569,6 +646,320 @@ def to_python_type(val):
     if hasattr(val, 'item'):  # numpy类型
         return val.item()
     return val
+
+
+# ============ 后备数据源辅助函数 ============
+
+def get_fallback_financial_data(code, market, year=None, enable_fallback=True):
+    """从财报API获取后备财务数据
+
+    Args:
+        code: 股票代码
+        market: 'CN' 或 'HK'
+        year: 报告年份（可选）
+        enable_fallback: 是否启用后备
+
+    Returns:
+        FinancialData 对象或 None
+    """
+    if not enable_fallback:
+        return None
+
+    try:
+        client = get_report_client()
+        if not client.is_available():
+            logger.debug(f"财报API不可用，跳过后备获取 {code}")
+            return None
+
+        market_enum = Market.CN if market == 'CN' else Market.HK
+        data = client.get_financial_data(code, market_enum, year)
+
+        if data:
+            logger.info(f"[后备] 成功从财报API获取 {code} {year or '最新'}年数据")
+        return data
+
+    except Exception as e:
+        logger.warning(f"[后备] 获取 {code} 财务数据失败: {e}")
+        return None
+
+
+def import_hk_interim_from_api(code, name, conn, cur):
+    """从财报API获取港股的季报/半年报数据
+
+    akshare的港股财务报表接口只有年报数据，
+    季报/半年报需要从财报API（港交所PDF）提取。
+
+    Args:
+        code: 股票代码
+        name: 股票名称
+        conn: 数据库连接
+        cur: 数据库游标
+
+    Returns:
+        导入的记录数
+    """
+    try:
+        client = get_report_client()
+        if not client.is_available():
+            logger.debug(f"财报API不可用，跳过港股季报/半年报获取 {code}")
+            return 0
+
+        count = 0
+
+        # 获取半年报和季报
+        for report_type in [ReportType.SEMI_ANNUAL, ReportType.QUARTERLY]:
+            try:
+                # 搜索报告
+                reports = client.search_reports(code, Market.HK, report_type, max_count=5)
+                if not reports:
+                    continue
+
+                logger.info(f"  [财报API] 找到 {code} {report_type.value} {len(reports)}份")
+
+                for report in reports:
+                    try:
+                        year = report.get('year')
+                        if not year:
+                            # 从release_time提取年份
+                            release_time = report.get('release_time', '')
+                            if release_time:
+                                import re
+                                match = re.search(r'(\d{4})', release_time)
+                                if match:
+                                    year = int(match.group(1))
+
+                        if not year:
+                            continue
+
+                        # 下载并提取数据
+                        download_result = client.download_report(code, Market.HK, report_type, max_count=1)
+                        if not download_result:
+                            continue
+
+                        pdf_files = download_result.get("files", [])
+                        pdf_ids = download_result.get("pdf_ids", [])
+
+                        if not pdf_files and not pdf_ids:
+                            continue
+
+                        # 提取财务数据
+                        if pdf_files:
+                            extracted = client.extract_content(pdf_path=pdf_files[0])
+                        else:
+                            extracted = client.extract_content(pdf_id=pdf_ids[0])
+
+                        if not extracted:
+                            continue
+
+                        # 转换并插入数据库（注意：港股财报单位是百万，需转换为元）
+                        financial_data = client._convert_to_financial_data(extracted, year)
+                        financial_data.report_type = report_type.value
+
+                        # 港股财报数据单位转换：百万 -> 元
+                        MILLION = 1_000_000
+                        if financial_data.revenue:
+                            financial_data.revenue = float(financial_data.revenue) * MILLION
+                        if financial_data.net_profit:
+                            financial_data.net_profit = float(financial_data.net_profit) * MILLION
+                        if financial_data.total_assets:
+                            financial_data.total_assets = float(financial_data.total_assets) * MILLION
+                        if financial_data.total_liabilities:
+                            financial_data.total_liabilities = float(financial_data.total_liabilities) * MILLION
+                        if financial_data.operating_cash_flow:
+                            financial_data.operating_cash_flow = float(financial_data.operating_cash_flow) * MILLION
+
+                        # 确定报告期类型映射
+                        db_report_type = report_type.value
+                        if report_type == ReportType.QUARTERLY:
+                            # 季报需要根据发布时间判断是Q1还是Q3
+                            release_time = report.get('release_time', '')
+                            if '05' in release_time or '04' in release_time:
+                                db_report_type = 'q1'
+                            else:
+                                db_report_type = 'q3'
+
+                        db_dict = financial_data.to_db_dict()
+                        db_dict['report_type'] = db_report_type
+
+                        # 插入数据库
+                        cur.execute("""
+                            INSERT INTO financial_statements (
+                                stock_code, report_year, report_type,
+                                revenue, net_profit, net_profit_deducted,
+                                total_assets, total_liabilities, total_equity,
+                                operating_cash_flow, investing_cash_flow, financing_cash_flow,
+                                free_cash_flow, roe, eps,
+                                cash_and_equivalents, short_term_debt, long_term_debt,
+                                accounts_receivable, inventory, rd_expense
+                            ) VALUES (
+                                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                            )
+                            ON CONFLICT (stock_code, report_year, report_type)
+                            DO UPDATE SET
+                                revenue = EXCLUDED.revenue,
+                                net_profit = EXCLUDED.net_profit,
+                                total_assets = EXCLUDED.total_assets,
+                                updated_at = NOW()
+                        """, (
+                            code, year, db_report_type,
+                            db_dict.get('revenue'), db_dict.get('net_profit'), db_dict.get('net_profit_deducted'),
+                            db_dict.get('total_assets'), db_dict.get('total_liabilities'), db_dict.get('total_equity'),
+                            db_dict.get('operating_cash_flow'), db_dict.get('investing_cash_flow'), db_dict.get('financing_cash_flow'),
+                            db_dict.get('free_cash_flow'), db_dict.get('roe'), db_dict.get('eps'),
+                            db_dict.get('cash_and_equivalents'), db_dict.get('short_term_debt'), db_dict.get('long_term_debt'),
+                            db_dict.get('accounts_receivable'), db_dict.get('inventory'), db_dict.get('rd_expense')
+                        ))
+
+                        count += 1
+                        logger.info(f"  [财报API] 导入 {code} {year} {db_report_type}")
+
+                        # 只导入最近一期
+                        break
+
+                    except Exception as e:
+                        logger.warning(f"  [财报API] 处理 {code} {report_type.value} 失败: {e}")
+                        continue
+
+            except Exception as e:
+                logger.warning(f"  [财报API] 获取 {code} {report_type.value} 失败: {e}")
+                continue
+
+        if count > 0:
+            conn.commit()
+
+        return count
+
+    except Exception as e:
+        logger.warning(f"[财报API] 获取 {code} 季报/半年报失败: {e}")
+        return 0
+
+
+def validate_financial_data(akshare_data, fallback_data, stock_code, report_year, enable_validation=False):
+    """校验akshare和后备数据的一致性
+
+    Args:
+        akshare_data: akshare获取的数据（字典格式）
+        fallback_data: FinancialData对象
+        stock_code: 股票代码
+        report_year: 报告年份
+        enable_validation: 是否启用校验
+
+    Returns:
+        ValidationReport 或 None
+    """
+    if not enable_validation or not fallback_data:
+        return None
+
+    try:
+        validator = get_validator()
+
+        # 将 FinancialData 转换为字典
+        fallback_dict = fallback_data.to_db_dict() if fallback_data else {}
+
+        report = validator.validate(
+            akshare_data=akshare_data,
+            report_api_data=fallback_dict,
+            stock_code=stock_code,
+            report_year=report_year
+        )
+
+        validator.log_report(report)
+
+        # 如果有问题，保存报告
+        if report.has_issues:
+            validator.save_report(report)
+
+        return report
+
+    except Exception as e:
+        logger.warning(f"[校验] {stock_code} 数据校验失败: {e}")
+        return None
+
+
+def insert_fallback_data_to_db(fallback_data, stock_code, conn, cur):
+    """将后备数据插入数据库
+
+    Args:
+        fallback_data: FinancialData对象
+        stock_code: 股票代码
+        conn: 数据库连接
+        cur: 数据库游标
+
+    Returns:
+        插入的记录数
+    """
+    if not fallback_data:
+        return 0
+
+    try:
+        db_data = fallback_data.to_db_dict()
+
+        insert_sql = """
+            INSERT INTO financial_statements (
+                stock_code, report_year, report_type, revenue, net_profit,
+                net_profit_deducted, total_assets, total_liabilities, total_equity,
+                operating_cash_flow, investing_cash_flow, financing_cash_flow, free_cash_flow,
+                cash_and_equivalents, short_term_debt, long_term_debt,
+                accounts_receivable, inventory, rd_expense, selling_expense, admin_expense,
+                eps, roe, asset_liability_ratio
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (stock_code, report_year, report_type) DO UPDATE SET
+                revenue = COALESCE(EXCLUDED.revenue, financial_statements.revenue),
+                net_profit = COALESCE(EXCLUDED.net_profit, financial_statements.net_profit),
+                net_profit_deducted = COALESCE(EXCLUDED.net_profit_deducted, financial_statements.net_profit_deducted),
+                total_assets = COALESCE(EXCLUDED.total_assets, financial_statements.total_assets),
+                total_liabilities = COALESCE(EXCLUDED.total_liabilities, financial_statements.total_liabilities),
+                total_equity = COALESCE(EXCLUDED.total_equity, financial_statements.total_equity),
+                operating_cash_flow = COALESCE(EXCLUDED.operating_cash_flow, financial_statements.operating_cash_flow),
+                investing_cash_flow = COALESCE(EXCLUDED.investing_cash_flow, financial_statements.investing_cash_flow),
+                financing_cash_flow = COALESCE(EXCLUDED.financing_cash_flow, financial_statements.financing_cash_flow),
+                free_cash_flow = COALESCE(EXCLUDED.free_cash_flow, financial_statements.free_cash_flow),
+                cash_and_equivalents = COALESCE(EXCLUDED.cash_and_equivalents, financial_statements.cash_and_equivalents),
+                short_term_debt = COALESCE(EXCLUDED.short_term_debt, financial_statements.short_term_debt),
+                long_term_debt = COALESCE(EXCLUDED.long_term_debt, financial_statements.long_term_debt),
+                accounts_receivable = COALESCE(EXCLUDED.accounts_receivable, financial_statements.accounts_receivable),
+                inventory = COALESCE(EXCLUDED.inventory, financial_statements.inventory),
+                rd_expense = COALESCE(EXCLUDED.rd_expense, financial_statements.rd_expense),
+                eps = COALESCE(EXCLUDED.eps, financial_statements.eps),
+                roe = COALESCE(EXCLUDED.roe, financial_statements.roe),
+                updated_at = CURRENT_TIMESTAMP
+        """
+
+        cur.execute(insert_sql, (
+            stock_code,
+            db_data.get('report_year'),
+            db_data.get('report_type', 'annual'),
+            db_data.get('revenue'),
+            db_data.get('net_profit'),
+            db_data.get('net_profit_deducted'),
+            db_data.get('total_assets'),
+            db_data.get('total_liabilities'),
+            db_data.get('total_equity'),
+            db_data.get('operating_cash_flow'),
+            db_data.get('investing_cash_flow'),
+            db_data.get('financing_cash_flow'),
+            db_data.get('free_cash_flow'),
+            db_data.get('cash_and_equivalents'),
+            db_data.get('short_term_debt'),
+            db_data.get('long_term_debt'),
+            db_data.get('accounts_receivable'),
+            db_data.get('inventory'),
+            db_data.get('rd_expense'),
+            db_data.get('selling_expense'),
+            db_data.get('admin_expense'),
+            db_data.get('eps'),
+            db_data.get('roe'),
+            db_data.get('asset_liability_ratio')
+        ))
+
+        conn.commit()
+        logger.info(f"[后备] 成功插入 {stock_code} {db_data.get('report_year')}年财务数据")
+        return 1
+
+    except Exception as e:
+        logger.error(f"[后备] 插入 {stock_code} 财务数据失败: {e}")
+        conn.rollback()
+        return 0
 
 
 def import_realtime_quotes():
@@ -767,9 +1158,21 @@ def extract_hk_report_item(df, item_name, report_date=None):
     return float(val)
 
 
-def import_hk_financial(code, name):
-    """导入港股财务数据（使用完整财务报表接口）"""
+def import_hk_financial(code, name, enable_fallback=True, enable_validation=False):
+    """导入港股财务数据（使用完整财务报表接口）
+
+    Args:
+        code: 股票代码
+        name: 股票名称
+        enable_fallback: 是否启用后备数据源（默认启用）
+        enable_validation: 是否启用数据校验
+
+    Returns:
+        导入的记录数
+    """
     print(f"  获取 {code} {name} 财务数据...", end=' ')
+
+    akshare_data_for_validation = None  # 存储用于校验的数据
 
     try:
         # 获取资产负债表
@@ -786,13 +1189,32 @@ def import_hk_financial(code, name):
         conn = get_db_connection()
         cur = conn.cursor()
 
-        # 获取所有可用的报告期（年报）
-        report_dates = balance_df[balance_df['REPORT_DATE'].str.contains('12-31', na=False)]['REPORT_DATE'].unique()
-        report_dates = sorted(report_dates, reverse=True)[:5]  # 最近5年
+        # 获取所有可用的报告期（年报 + 半年报 + 季报）
+        # 部分港股也有季报，先检查所有可用报告期
+        all_report_dates = balance_df['REPORT_DATE'].unique()
+        valid_report_dates = []
+        for rd in all_report_dates:
+            rd_str = str(rd) if rd else ''
+            # 支持所有标准报告期: 03-31(Q1), 06-30(半年报), 09-30(Q3), 12-31(年报)
+            if '12-31' in rd_str or '06-30' in rd_str or '09-30' in rd_str or '03-31' in rd_str:
+                valid_report_dates.append(rd_str)
+        report_dates = sorted(valid_report_dates, reverse=True)[:20]  # 最近20期（约5年所有报告期）
 
         count = 0
         for report_date in report_dates:
             try:
+                # 确定报告期类型
+                if '12-31' in report_date:
+                    report_type = 'annual'
+                elif '06-30' in report_date:
+                    report_type = 'semi_annual'
+                elif '09-30' in report_date:
+                    report_type = 'q3'
+                elif '03-31' in report_date:
+                    report_type = 'q1'
+                else:
+                    continue
+
                 # 提取报告年份
                 report_year = int(report_date[:4])
 
@@ -882,7 +1304,7 @@ def import_hk_financial(code, name):
                         updated_at = CURRENT_TIMESTAMP
                 """
                 cur.execute(insert_sql, (
-                    code, report_year, 'annual',
+                    code, report_year, report_type,  # 动态报告期类型
                     revenue, net_profit, total_assets, total_liabilities, total_equity,
                     operating_cash_flow, investing_cash_flow, financing_cash_flow,
                     free_cash_flow, roe, asset_liability_ratio,
@@ -890,6 +1312,24 @@ def import_hk_financial(code, name):
                     interest_expense
                 ))
                 count += 1
+
+                # 保存最新年报数据用于校验（只保存第一条，即最新的）
+                if enable_validation and akshare_data_for_validation is None:
+                    akshare_data_for_validation = {
+                        'report_year': report_year,
+                        'revenue': revenue,
+                        'net_profit': net_profit,
+                        'total_assets': total_assets,
+                        'total_liabilities': total_liabilities,
+                        'total_equity': total_equity,
+                        'operating_cash_flow': operating_cash_flow,
+                        'investing_cash_flow': investing_cash_flow,
+                        'financing_cash_flow': financing_cash_flow,
+                        'free_cash_flow': free_cash_flow,
+                        'cash_and_equivalents': cash_and_equivalents,
+                        'roe': roe,
+                    }
+
             except Exception as e:
                 print(f"\n    {report_date} 处理失败: {e}")
                 continue
@@ -898,11 +1338,45 @@ def import_hk_financial(code, name):
         cur.close()
         conn.close()
 
-        print(f"✅ {count} 期")
+        print(f"✅ {count} 期 (年报)")
+
+        # akshare只有年报数据，从财报API获取季报/半年报
+        if enable_fallback:
+            conn2 = get_db_connection()
+            cur2 = conn2.cursor()
+            interim_count = import_hk_interim_from_api(code, name, conn2, cur2)
+            cur2.close()
+            conn2.close()
+            if interim_count > 0:
+                print(f"  [财报API] ✅ 额外导入 {interim_count} 期季报/半年报")
+                count += interim_count
+
+        # 数据校验（如果启用）
+        if enable_validation and akshare_data_for_validation:
+            latest_year = akshare_data_for_validation.get('report_year')
+            fallback_data = get_fallback_financial_data(code, 'HK', latest_year, enable_fallback=True)
+            validate_financial_data(akshare_data_for_validation, fallback_data, code, latest_year, enable_validation=True)
+
         return count
 
     except Exception as e:
         print(f"❌ 错误: {e}")
+
+        # 后备数据源：akshare失败时尝试从财报API获取
+        if enable_fallback:
+            print(f"  [后备] 尝试从财报API获取 {code} 数据...")
+            fallback_data = get_fallback_financial_data(code, 'HK', enable_fallback=True)
+
+            if fallback_data:
+                conn = get_db_connection()
+                cur = conn.cursor()
+                count = insert_fallback_data_to_db(fallback_data, code, conn, cur)
+                cur.close()
+                conn.close()
+                if count > 0:
+                    print(f"  [后备] ✅ 成功从财报API获取 {count} 期数据")
+                    return count
+
         return 0
 
 
@@ -1408,6 +1882,12 @@ def parse_args():
                         help='只更新指定股票代码（多个用逗号分隔）')
     parser.add_argument('--no-realtime', action='store_true',
                         help='跳过实时行情更新')
+    parser.add_argument('--no-fallback', action='store_true',
+                        help='禁用后备数据源（财报API）')
+    parser.add_argument('--validate', action='store_true',
+                        help='启用数据交叉校验（对比akshare和财报API）')
+    parser.add_argument('--validate-only', action='store_true',
+                        help='仅执行数据校验，不导入数据')
     return parser.parse_args()
 
 
@@ -1432,6 +1912,26 @@ def main():
         incremental = True
 
     print(f"更新模式: {mode}")
+
+    # 后备数据源和校验配置
+    enable_fallback = not args.no_fallback
+    enable_validation = args.validate or args.validate_only
+
+    if enable_fallback:
+        # 检查财报API是否可用
+        client = get_report_client()
+        if client.is_available():
+            print("后备数据源: ✅ 财报API可用")
+        else:
+            print("后备数据源: ⚠️ 财报API不可用，将仅使用akshare")
+            enable_fallback = False
+    else:
+        print("后备数据源: 已禁用")
+
+    if enable_validation:
+        print("数据校验: ✅ 已启用")
+    if args.validate_only:
+        print("⚠️ 仅校验模式，不导入数据")
 
     # 确定要更新的股票
     if args.stock:
@@ -1485,9 +1985,20 @@ def main():
         if args.force or args.missing:
             print("\n=== 导入A股财务报表数据 ===")
             for code, info in a_stocks_to_update.items():
-                count = import_financial_statements(code, info['name'])
-                financial_count += count
-                time.sleep(0.5)
+                if not args.validate_only:
+                    count = import_financial_statements(
+                        code, info['name'],
+                        enable_fallback=enable_fallback,
+                        enable_validation=enable_validation
+                    )
+                    financial_count += count
+                    time.sleep(0.5)
+                elif enable_validation:
+                    # 仅校验模式：只执行校验
+                    print(f"  校验 {code} {info['name']}...")
+                    fallback_data = get_fallback_financial_data(code, 'CN', enable_fallback=True)
+                    if fallback_data:
+                        validate_financial_data({}, fallback_data, code, fallback_data.report_year, enable_validation=True)
 
         # 4. 导入A股分红数据
         if args.force or args.missing:
@@ -1524,8 +2035,19 @@ def main():
         if args.force or args.missing:
             print("\n=== 导入港股财务数据 ===")
             for code, info in hk_stocks_to_update.items():
-                count = import_hk_financial(code, info['name'])
-                financial_count += count
+                if not args.validate_only:
+                    count = import_hk_financial(
+                        code, info['name'],
+                        enable_fallback=enable_fallback,
+                        enable_validation=enable_validation
+                    )
+                    financial_count += count
+                elif enable_validation:
+                    # 仅校验模式：只执行校验
+                    print(f"  校验 {code} {info['name']}...")
+                    fallback_data = get_fallback_financial_data(code, 'HK', enable_fallback=True)
+                    if fallback_data:
+                        validate_financial_data({}, fallback_data, code, fallback_data.report_year, enable_validation=True)
                 time.sleep(0.5)
 
         # 8. 导入港股分红数据

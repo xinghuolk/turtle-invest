@@ -18,6 +18,7 @@ from statistics import median
 import logging
 import akshare as ak
 from utils import parse_percentage, validate_payout_ratio
+from ttm_calculator import TTMCalculator, get_ttm_calculator
 
 # 配置日志
 logging.basicConfig(
@@ -831,14 +832,28 @@ def calculate_penetrating_yield(stock_code):
     if not financials:
         return result, [], None
 
-    # 1. 计算保守净利润
-    # 转换 Decimal 为 float 以避免类型问题
+    # 1. 计算保守净利润（优先使用TTM数据）
+    # 先提取年报净利润（后续计算需要）
     net_profits = [float(f['net_profit']) for f in financials if f.get('net_profit')]
-    n_cons_result = calculate_conservative_net_profit(net_profits, industry)
 
-    if n_cons_result:
-        result['n_cons'] = n_cons_result['n_cons']
-        result['n_cons_method'] = n_cons_result['method']
+    ttm_calc = get_ttm_calculator()
+    ttm_result = ttm_calc.get_conservative_ttm(stock_code, industry)
+
+    if ttm_result:
+        # 使用TTM数据
+        result['n_cons'] = ttm_result.n_cons
+        result['n_cons_method'] = f'{ttm_result.method}({ttm_result.data_source})'
+        result['ttm_latest'] = ttm_result.latest_ttm
+        result['ttm_median'] = ttm_result.ttm_median
+        logger.info(f"{stock_code} 使用{ttm_result.data_source}数据: 保守净利润={ttm_result.n_cons/1e8:.2f}亿 ({ttm_result.method})")
+        n_cons_result = {'n_cons': ttm_result.n_cons, 'method': ttm_result.method}
+    else:
+        # 回退到年报数据
+        n_cons_result = calculate_conservative_net_profit(net_profits, industry)
+        if n_cons_result:
+            result['n_cons'] = n_cons_result['n_cons']
+            result['n_cons_method'] = n_cons_result['method']
+            logger.info(f"{stock_code} 回退到年报数据: 保守净利润={n_cons_result['n_cons']/1e8:.2f}亿")
 
     # 2. 计算有效支付率
     fcf = float(financials[0].get('free_cash_flow')) if financials and financials[0].get('free_cash_flow') else None
