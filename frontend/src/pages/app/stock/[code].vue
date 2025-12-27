@@ -148,6 +148,30 @@ function getValuationClass(isOvervalued: boolean | null): string {
   return isOvervalued ? 'has-text-danger' : 'has-text-success'
 }
 
+// 格式化百分比
+function formatPercent(value: number | null): string {
+  if (value === null || value === undefined) return '-'
+  return (value * 100).toFixed(2) + '%'
+}
+
+// 增长率样式
+function getGrowthClass(value: number | null): string {
+  if (value === null || value === undefined) return ''
+  if (value > 0.1) return 'has-text-success'
+  if (value > 0) return 'has-text-info'
+  if (value > -0.1) return 'has-text-warning'
+  return 'has-text-danger'
+}
+
+// 扣现金PE样式
+function getPeExCashClass(value: number | null): string {
+  if (value === null || value === undefined) return ''
+  if (value < 10) return 'has-text-success'
+  if (value < 15) return 'has-text-info'
+  if (value < 25) return 'has-text-warning'
+  return 'has-text-danger'
+}
+
 // 当前估值数据
 const currentValuation = computed(() => {
   return customValuation.value || stockData.value?.valuation
@@ -497,6 +521,28 @@ onMounted(() => {
                   {{ stockData.valuation?.params?.buybackAmount
                     ? formatBillion(stockData.valuation.params.buybackAmount * 100000000)
                     : '0亿' }}
+                </p>
+              </div>
+              <div class="column is-4">
+                <p class="has-text-grey is-size-7">扣现金PE</p>
+                <p class="has-text-weight-bold" :class="getPeExCashClass(stockData.coreIndicators.peExCash)">
+                  {{ stockData.coreIndicators.peExCash ? formatNumber(stockData.coreIndicators.peExCash) : '-' }}
+                </p>
+              </div>
+              <div class="column is-4">
+                <p class="has-text-grey is-size-7">营收增长率(3年)</p>
+                <p class="has-text-weight-bold" :class="getGrowthClass(stockData.coreIndicators.revenueGrowth3y)">
+                  {{ stockData.coreIndicators.revenueGrowth3y != null
+                    ? formatPercent(stockData.coreIndicators.revenueGrowth3y)
+                    : '-' }}
+                </p>
+              </div>
+              <div class="column is-4">
+                <p class="has-text-grey is-size-7">利润增长率(3年)</p>
+                <p class="has-text-weight-bold" :class="getGrowthClass(stockData.coreIndicators.profitGrowth3y)">
+                  {{ stockData.coreIndicators.profitGrowth3y != null
+                    ? formatPercent(stockData.coreIndicators.profitGrowth3y)
+                    : '-' }}
                 </p>
               </div>
             </div>

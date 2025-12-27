@@ -982,6 +982,38 @@ def calculate_penetrating_yield(stock_code):
     dividend_years = [r['year'] for r in dividend_records if r.get('cash_dividend') and float(r['cash_dividend']) > 0]
     result['consecutive_dividend_years'] = len(dividend_years)
 
+    # 6. 计算扣除现金后的PE (PE_ex_cash)
+    # PE_ex_cash = (市值 - 净现金) / 净利润
+    # 净现金 = 现金及等价物 - 有息负债
+    if market_cap and market_cap > 0 and n_cons and n_cons > 0:
+        net_cash = 0
+        if cash_and_equivalents:
+            net_cash = cash_and_equivalents
+        if interest_bearing_debt:
+            net_cash -= interest_bearing_debt
+
+        result['net_cash'] = net_cash
+
+        # 扣除现金后的企业价值
+        enterprise_value = float(market_cap) - net_cash
+        if enterprise_value > 0:
+            result['pe_ex_cash'] = enterprise_value / n_cons
+            logger.info(f"{stock_code} PE_ex_cash: {result['pe_ex_cash']:.2f} (市值={market_cap/1e8:.0f}亿, 净现金={net_cash/1e8:.0f}亿)")
+
+    # 7. 计算增长率 (3年复合增长率)
+    if financials and len(financials) >= 3:
+        # 营收增长率
+        revenues = [float(f.get('revenue')) for f in financials[:4] if f.get('revenue')]
+        if len(revenues) >= 2 and revenues[-1] and revenues[-1] > 0:
+            years = len(revenues) - 1
+            result['revenue_growth_3y'] = (revenues[0] / revenues[-1]) ** (1 / years) - 1
+
+        # 利润增长率
+        profits = [float(f.get('net_profit')) for f in financials[:4] if f.get('net_profit') and float(f.get('net_profit')) > 0]
+        if len(profits) >= 2 and profits[-1] and profits[-1] > 0:
+            years = len(profits) - 1
+            result['profit_growth_3y'] = (profits[0] / profits[-1]) ** (1 / years) - 1
+
     return result, financials, cash_health
 
 
@@ -1003,7 +1035,8 @@ def save_indicators(indicators, health_scores, health_flags):
             health_score_profitability, health_score_solvency, health_score_growth,
             health_score_operation, health_score_cashflow, health_score_total,
             health_flags,
-            rcf, cash_reserve, cov_div, buffer_months, cash_health_flag
+            rcf, cash_reserve, cov_div, buffer_months, cash_health_flag,
+            pe_ex_cash, net_cash, revenue_growth_3y, profit_growth_3y
         ) VALUES (
             %(stock_code)s, %(calc_date)s,
             %(penetrating_yield)s, %(owner_earnings)s,
@@ -1014,7 +1047,8 @@ def save_indicators(indicators, health_scores, health_flags):
             %(health_score_profitability)s, %(health_score_solvency)s, %(health_score_growth)s,
             %(health_score_operation)s, %(health_score_cashflow)s, %(health_score_total)s,
             %(health_flags)s,
-            %(rcf)s, %(cash_reserve)s, %(cov_div)s, %(buffer_months)s, %(cash_health_flag)s
+            %(rcf)s, %(cash_reserve)s, %(cov_div)s, %(buffer_months)s, %(cash_health_flag)s,
+            %(pe_ex_cash)s, %(net_cash)s, %(revenue_growth_3y)s, %(profit_growth_3y)s
         )
         ON CONFLICT (stock_code, calc_date) DO UPDATE SET
             penetrating_yield = EXCLUDED.penetrating_yield,
@@ -1038,6 +1072,10 @@ def save_indicators(indicators, health_scores, health_flags):
             cov_div = EXCLUDED.cov_div,
             buffer_months = EXCLUDED.buffer_months,
             cash_health_flag = EXCLUDED.cash_health_flag,
+            pe_ex_cash = EXCLUDED.pe_ex_cash,
+            net_cash = EXCLUDED.net_cash,
+            revenue_growth_3y = EXCLUDED.revenue_growth_3y,
+            profit_growth_3y = EXCLUDED.profit_growth_3y,
             updated_at = CURRENT_TIMESTAMP
     """
 
@@ -1047,7 +1085,8 @@ def save_indicators(indicators, health_scores, health_flags):
         'dividend_yield', 'dividend_yield_avg_3y', 'consecutive_dividend_years',
         'payout_ratio', 'payout_ratio_avg_3y',
         'roe_avg_3y', 'profit_quality', 'debt_ratio', 'fcf_yield',
-        'rcf', 'cash_reserve', 'cov_div', 'buffer_months', 'cash_health_flag'
+        'rcf', 'cash_reserve', 'cov_div', 'buffer_months', 'cash_health_flag',
+        'pe_ex_cash', 'net_cash', 'revenue_growth_3y', 'profit_growth_3y'
     ]
     for key in default_fields:
         if key not in data:

@@ -56,6 +56,8 @@ async function getStockDetail(stockCode) {
       ci.fcf_yield,
       ci.revenue_growth_3y,
       ci.profit_growth_3y,
+      ci.pe_ex_cash,
+      ci.net_cash,
       ci.health_score_profitability,
       ci.health_score_solvency,
       ci.health_score_growth,
@@ -265,7 +267,9 @@ function formatDetailResponse(detail, profitTrend, dividendHistory) {
       profitQuality: detail.profit_quality ? parseFloat(detail.profit_quality) : null,
       fcfYield: detail.fcf_yield ? parseFloat(detail.fcf_yield) : null,
       revenueGrowth3y: detail.revenue_growth_3y ? parseFloat(detail.revenue_growth_3y) : null,
-      profitGrowth3y: detail.profit_growth_3y ? parseFloat(detail.profit_growth_3y) : null
+      profitGrowth3y: detail.profit_growth_3y ? parseFloat(detail.profit_growth_3y) : null,
+      peExCash: detail.pe_ex_cash ? parseFloat(detail.pe_ex_cash) : null,
+      netCash: detail.net_cash ? parseFloat(detail.net_cash) : null
     },
     // 健康评分
     healthScores: {
